@@ -10,14 +10,14 @@
     <main>
         <header>
             <h1>Quickstart</h1>
-            <p class="subtitle">От установки до первой поляры за 10 минут.</p>
+            <p class="subtitle">От установки до первой поляры.</p>
         </header>
 
         <nav class="topnav">
             <a href="/">На главную</a>
             <a href="/account">Кабинет</a>
             <a href="mesh">Построение сетки</a>
-            <a href="gpu">GPU-режим</a>
+            <a href="gpu">Процессор и SU2</a>
             <a href="optimization">Оптимизация</a>
             <a href="troubleshooting">Решение проблем</a>
         </nav>
@@ -44,22 +44,10 @@
             полный путь — он понадобится в шаге 4.
         </p>
 
-        <h2>2. Установка Microsoft MPI (только Windows)</h2>
-        <p>
-            Для многоядерных расчётов на Windows требуется Microsoft MPI.
-            Скачайте и установите
-            <a href="https://learn.microsoft.com/en-us/message-passing-interface/microsoft-mpi" target="_blank" rel="noopener">msmpisetup.exe</a>
-            (версия 10.1.3 или новее).
-        </p>
-        <p>
-            После установки проверьте, что команда <code>mpiexec</code>
-            доступна:
-        </p>
-        <pre><code>mpiexec --version</code></pre>
-        <p>
-            На Linux OpenMPI обычно уже установлен. Если нет, поставьте
-            пакет: <code>sudo apt install openmpi-bin libopenmpi-dev</code>.
-        </p>
+        <h2>2. Выбор режима запуска</h2>
+        <p>Для сборки OpenMP можно пропустить установку MPI. Для сборки MPI
+            понадобится совместимая среда с командой <code>mpiexec</code>.
+            <a href="gpu">Как выбрать режим в Arena</a>.</p>
 
         <h2>3. Установка Gmsh</h2>
         <p>
@@ -76,8 +64,8 @@ choco install gmsh         # Windows (Chocolatey)</code></pre>
 
         <h2>4. Установка AeroOpt</h2>
         <p>
-            Скачайте установщик из
-            <a href="/#download">раздела загрузок</a> на главной странице.
+            Запросите установщик в
+            <a href="/#download">разделе установки</a> на главной странице.
             Запустите его и следуйте инструкциям.
         </p>
         <p>
@@ -148,7 +136,7 @@ choco install gmsh         # Windows (Chocolatey)</code></pre>
         <h2>9. Что дальше</h2>
         <ul>
             <li><a href="mesh">Подробнее о построении сетки</a></li>
-            <li><a href="gpu">Ускорение на GPU (видеокарта NVIDIA)</a></li>
+            <li><a href="gpu">Настройка OpenMP и MPI</a></li>
             <li><a href="optimization">Параметрическая оптимизация формы</a></li>
             <li><a href="troubleshooting">Если что-то пошло не так</a></li>
         </ul>
