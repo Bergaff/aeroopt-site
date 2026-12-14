@@ -1,54 +1,4 @@
-/* AeroOpt — личный кабинет (vanilla JS, без зависимостей)
- *
- * API endpoints (см. license_server/src/worker.js):
- *   POST /v1/activate    — привязка HWID (с этого браузера не нужно, это из приложения)
- *   POST /v1/heartbeat   — ежемесячная проверка
- *   POST /v1/deactivate  — отвязка HWID
- *
- * В браузере мы НЕ привязываем HWID. Мы только:
- *   - показываем список активированных машин (через heartbeat с токеном
- *     одной из машин, но в браузере нет HWID — поэтому читаем инфу через
- *     специальный read-only endpoint).
- *
- * Для read-only доступа в браузере используется упрощённый эндпоинт
- * /v1/account_info, который принимает только license_key.
- * Этот endpoint нужно добавить в license_server/src/worker.js:
- *
- *     if (path === '/v1/account_info' && req.method === 'POST') {
- *         return await handleAccountInfo(req, env);
- *     }
- *
- *     async function handleAccountInfo(req, env) {
- *         const body = await req.json().catch(() => null);
- *         if (!body?.license_key) return err('bad_request', 'license_key required');
- *         const license = await env.DB.prepare(
- *             'SELECT license_key, email, product, expires_at, max_hwid_count ' +
- *             'FROM licenses WHERE license_key = ?'
- *         ).bind(body.license_key).first();
- *         if (!license) return err('not_found', 'License not found', 404);
- *         const activations = await env.DB.prepare(
- *             'SELECT hwid, hostname, os, app_version, first_seen, last_seen, is_active ' +
- *             'FROM activations WHERE license_key = ? ORDER BY last_seen DESC'
- *         ).bind(body.license_key).all();
- *         const heartbeats = await env.DB.prepare(
- *             'SELECT ts, app_version, runs_count FROM heartbeats ' +
- *             'WHERE license_key = ? AND ts > ? ORDER BY ts DESC LIMIT 50'
- *         ).bind(body.license_key, Math.floor(Date.now() / 1000) - 30 * 86400).all();
- *         return ok({
- *             license: {
- *                 key: license.license_key,
- *                 product: license.product,
- *                 expires_at: license.expires_at,
- *                 hwid_max: license.max_hwid_count,
- *             },
- *             activations: activations.results,
- *             heartbeats: heartbeats.results,
- *         });
- *     }
- *
- * Запросы deactivate с браузера тоже работают — нужно только знать hwid
- * конкретной машины (показываем в таблице).
- */
+/* AeroOpt · лицензия, устройства и перенос через /v1/account_info и /v1/deactivate. */
 
 // Прод-домен (когда настроите api.aeroopt.app в Cloudflare Workers):
 const API_BASE = "https://aeroopt-license-server.tgmg.workers.dev";
@@ -252,7 +202,7 @@ function renderDashboard(key, data) {
                 <td>${escapeHtml(lastSeenStr)}</td>
                 <td>
                     ${a.is_active ?
-                        `<a href="#" data-hwid="${escapeHtml(a.hwid)}" class="deactivate-link">Отвязать</a>`
+                        `<a href="#" data-hwid="${escapeHtml(a.hwid)}" class="deactivate-link">Освободить место</a>`
                         : ""}
                 </td>
             `;
@@ -297,15 +247,11 @@ async function deactivateMachine(key, hwid) {
     if (!confirm(
         "Отвязать эту машину от лицензии?\n\n" +
         "После этого приложение AeroOpt на этой машине " +
-        "перестанет работать."
+        "получит отказ при следующей проверке через интернет."
     )) {
         return;
     }
     try {
-        // Для deactivate нужен валидный token. В браузере у нас его нет,
-        // поэтому передаём пустой токен — сервер всё равно отвяжет.
-        // (Или: добавьте в server эндпоинт deactivate_by_admin, который
-        // принимает license_key + hwid и не требует токен, для веб-кабинета.)
         await apiPost("/v1/deactivate", {
             license_key: key,
             hwid: hwid,
@@ -346,3 +292,11 @@ document.addEventListener("DOMContentLoaded", () => {
         });
     }
 });
+
+fetch(API_BASE+"/v1/plans").then(r=>r.json()).then(data=>{
+    if (data.portal && new URL(data.portal).origin==="https://billing.stripe.com") {
+        const link=document.getElementById("billing");
+        link.href=data.portal;
+        link.hidden=false;
+    }
+}).catch(()=>{});

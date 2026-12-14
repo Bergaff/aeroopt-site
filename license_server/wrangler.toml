@@ -53,3 +53,6 @@ ADMIN_AUDIT_LOG_RETENTION_DAYS = "365"  # хранить audit log год
 # binding = "RATE_LIMIT"
 # id = "REPLACE_AFTER_KV_CREATE"
 # preview_id = "REPLACE_AFTER_KV_PREVIEW"
+
+[triggers]
+crons = ["*/15 * * * *"]

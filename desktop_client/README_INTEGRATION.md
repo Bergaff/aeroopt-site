@@ -1,3 +1,5 @@
+> Для Arena используйте [инструкцию Ed25519 и Stripe](../license_server/ARENA.md). Описанная ниже настройка HMAC относится к старым версиям.
+
 # Интеграция лицензий в десктопное приложение AeroOpt
 
 Архитектура 4.1: **AeroOpt → Cloudflare Worker (HTTPS) → D1**.

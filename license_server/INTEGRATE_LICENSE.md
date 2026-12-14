@@ -1,3 +1,5 @@
+> Для Arena используйте [инструкцию Ed25519 и Stripe](../license_server/ARENA.md). Описанная ниже настройка HMAC относится к старым версиям.
+
 # License Server API — справочник (AeroOpt 4.1)
 
 Cloudflare Worker + D1. Базовый URL:

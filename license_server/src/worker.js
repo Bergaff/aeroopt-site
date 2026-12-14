@@ -22,38 +22,16 @@
  *   POST /v1/admin/set_note  — примечание                 (X-Admin-Token)
  *   GET  /healthz            — пинг
  *
- * Подпись ответов: HMAC-SHA256 по КАНОНИЧЕСКОМУ JSON (ключи отсортированы,
- * без пробелов). Клиент (license_checker.py) считает ровно так же.
- * Секрет — env.LICENSE_HMAC_KEY (wrangler secret), и он же вшит в клиент.
+ * POST /v1/trial, GET /v1/plans, GET и POST /v1/admin/dashboard.
+ * Ed25519 по каноническому JSON. На период миграции старых клиентов
+ * можно оставить LICENSE_HMAC_KEY. Закрытый ключ Ed25519 хранится в Worker.
  *
  * Схема БД — schema.sql (новая база) и migrate_2026.sql (боевая база).
  */
 
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 
-// Git-деплой иногда без nodejs_compat — глобального Buffer нет.
-if (typeof globalThis.Buffer === 'undefined') {
-    globalThis.Buffer = {
-        from(data, enc) {
-            if (typeof data === 'string') {
-                if (enc === 'hex') {
-                    const hex = data.length % 2 ? '0' + data : data;
-                    const u = new Uint8Array(hex.length / 2);
-                    for (let i = 0; i < u.length; i++) {
-                        u[i] = parseInt(hex.substr(i * 2, 2), 16);
-                    }
-                    return u;
-                }
-                return new TextEncoder().encode(data);
-            }
-            if (data instanceof ArrayBuffer) return new Uint8Array(data);
-            if (ArrayBuffer.isView(data)) {
-                return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-            }
-            return new Uint8Array(data);
-        },
-    };
-}
+import { Buffer } from 'node:buffer';
 
 // =====================================================================
 // Константы
@@ -72,7 +50,7 @@ const PRODUCTS = {
     edu:      { default_machines: 1, duration_days: null,
                features: ['basic', 'sweep', 'optimization', 'rans'] },
     trial:    { default_machines: 1, duration_days: 14,
-               features: ['basic', 'sweep'] },
+               features: ['basic', 'sweep', 'optimization', 'rans', 'gpu'] },
 };
 
 const GRACE_DAYS = 7;          // дни после истечения, когда приложение ещё работает
@@ -88,6 +66,7 @@ const ALLOWED_ORIGINS = [
     'https://www.aeroopt.app',
     'https://bergaff.github.io',
     'https://aeroopt-site.pages.dev',
+    'https://arena-01a07108-su2-app.aeroopt-site.pages.dev',
     'http://localhost:8000',
     'http://localhost:8080',
     'http://localhost:8788',
@@ -154,12 +133,12 @@ const SIGNED_FIELDS = [
     'hwid_count', 'hwid_max', 'features', 'token', 'server_ts',
 ];
 
-function signLicensePayload(extra, secret) {
+async function signLicensePayload(extra, sign) {
     const payload = { server_ts: Math.floor(Date.now() / 1000) };
     for (const f of SIGNED_FIELDS) {
         if (extra[f] !== undefined) payload[f] = extra[f];
     }
-    const signature = hmacHex(secret, canonical(payload));
+    const signature = await sign(payload);
     return { payload, signature };
 }
 
@@ -201,10 +180,10 @@ function featuresForPlan(plan) {
 }
 
 // Статус лицензии по сроку: active | grace | expired
-function licenseTimeStatus(expiresAt, now) {
+function licenseTimeStatus(expiresAt, now, plan) {
     if (!expiresAt) return 'active'; // бессрочная
     if (expiresAt > now) return 'active';
-    if (expiresAt + GRACE_DAYS * DAY > now) return 'grace';
+    if (plan !== 'trial' && expiresAt + GRACE_DAYS * DAY > now) return 'grace';
     return 'expired';
 }
 
@@ -306,12 +285,16 @@ async function handleActivate(req, env) {
     }
 
     const expiresAt = licenseExpires(license);
-    const timeStatus = licenseTimeStatus(expiresAt, now);
+    const timeStatus = licenseTimeStatus(expiresAt, now, licensePlan(license));
     if (timeStatus === 'expired') {
         return err('expired', 'License expired. Renew at https://aeroopt.app', 403);
     }
 
     const plan = licensePlan(license);
+    if (plan==='trial') {
+        const bound = await env.DB.prepare('SELECT device FROM trials WHERE license_key=?').bind(key).first();
+        if (bound && bound.device !== await sha256Hex(hwid)) return err('trial_device','Trial bound to device',403);
+    }
     const maxMachines = licenseMaxMachines(license);
     const features = licenseFeatures(license);
 
@@ -350,20 +333,20 @@ async function handleActivate(req, env) {
 
     await logHeartbeat(env, key, hwid, app_version);
 
-    const { payload, signature } = signLicensePayload({
+    const { payload, signature } = await signLicensePayload({
         status: timeStatus,
         license_key: key,
         hwid,
         product: plan,
         plan,
         expires_at: expiresAt,
-        grace_until: expiresAt ? expiresAt + GRACE_DAYS * DAY : null,
+        grace_until: expiresAt ? expiresAt + (licensePlan(license) === 'trial' ? 0 : GRACE_DAYS * DAY) : null,
         offline_until: now + OFFLINE_DAYS * DAY,
         hwid_count: count.results[0].n,
         hwid_max: maxMachines,
         features,
         token,
-    }, env.LICENSE_HMAC_KEY);
+    }, env.sign);
 
     return ok({ ...payload, signature });
 }
@@ -401,7 +384,7 @@ async function handleHeartbeat(req, env) {
     }
 
     const expiresAt = licenseExpires(license);
-    const timeStatus = licenseTimeStatus(expiresAt, now);
+    const timeStatus = licenseTimeStatus(expiresAt, now, licensePlan(license));
     if (timeStatus === 'expired') {
         return err('expired', 'License expired. Renew at https://aeroopt.app', 403);
     }
@@ -418,20 +401,20 @@ async function handleHeartbeat(req, env) {
     await logHeartbeat(env, key, hwid, app_version);
 
     const active = await getActiveActivations(env, key);
-    const { payload, signature } = signLicensePayload({
+    const { payload, signature } = await signLicensePayload({
         status: timeStatus,
         license_key: key,
         hwid,
         product: licensePlan(license),
         plan: licensePlan(license),
         expires_at: expiresAt,
-        grace_until: expiresAt ? expiresAt + GRACE_DAYS * DAY : null,
+        grace_until: expiresAt ? expiresAt + (licensePlan(license) === 'trial' ? 0 : GRACE_DAYS * DAY) : null,
         offline_until: now + OFFLINE_DAYS * DAY,
         hwid_count: active.length,
         hwid_max: licenseMaxMachines(license),
         features: licenseFeatures(license),
         token: newToken,
-    }, env.LICENSE_HMAC_KEY);
+    }, env.sign);
 
     return ok({ ...payload, signature });
 }
@@ -469,7 +452,7 @@ async function handleDeactivate(req, env) {
         ).bind(tokenHash, key, Math.floor(Date.now() / 1000)).run().catch(() => {});
     }
     const payload = {deactivated: true, license_key: key, hwid, server_ts: Math.floor(Date.now()/1000)};
-    return ok({...payload, signature: hmacHex(env.LICENSE_HMAC_KEY, canonical(payload))});
+    return ok({...payload, signature: await env.sign(payload)});
 }
 
 /**
@@ -491,7 +474,7 @@ async function handleRunToken(req, env) {
     if (!license) return err('invalid_key', 'License key not found', 404);
     if (license.revoked_at) return err('revoked', 'License revoked', 403);
     const expiresAt = licenseExpires(license);
-    if (licenseTimeStatus(expiresAt, now) === 'expired') {
+    if (licenseTimeStatus(expiresAt, now, licensePlan(license)) === 'expired') {
         return err('expired', 'License expired', 403);
     }
 
@@ -507,6 +490,11 @@ async function handleRunToken(req, env) {
     } catch { tokenOk = false; }
     if (!tokenOk) return err('bad_token', 'Invalid token', 403);
 
+    const seen = await env.DB.prepare(`UPDATE activations SET last_seen=?
+        WHERE license_key=? AND hwid=? AND is_active=1 AND revoked_at IS NULL AND last_token=?
+        AND EXISTS (SELECT 1 FROM licenses WHERE license_key=? AND revoked_at IS NULL)`)
+        .bind(now,key,hwid,token,key).run();
+    if (!seen.meta.changes) return err('not_active','Check activation',403);
     const runToken = randomBytes(24).toString('hex');
     const payload = {
         run_token: runToken,
@@ -515,7 +503,7 @@ async function handleRunToken(req, env) {
         hwid,
         server_ts: now,
     };
-    const signature = hmacHex(env.LICENSE_HMAC_KEY, canonical(payload));
+    const signature = await env.sign(payload);
     return ok({ ...payload, signature });
 }
 
@@ -564,7 +552,7 @@ async function handleAccountInfo(req, env) {
             expires_at: licenseExpires(license),
             hwid_max: licenseMaxMachines(license),
             revoked: !!license.revoked_at,
-            note: license.note || '',
+            note: '',
             features: licenseFeatures(license),
         },
         activations: activations.map((a) => ({
@@ -636,6 +624,8 @@ async function handleStripeWebhook(req, env) {
     const checkout = ['checkout.session.completed', 'checkout.session.async_payment_succeeded']
         .includes(event.type);
     const now = Math.floor(Date.now() / 1000);
+    if (event.type==='invoice.paid' && session) return subscriptionInvoice(event,env,now);
+    if (checkout && session?.mode==='subscription') return ok({ignored:true});
     const record = env.DB.prepare(`INSERT INTO stripe_events
         (event_id,event_type,payload,processed_at,license_key) VALUES (?,?,?,?,?)
         ON CONFLICT(event_id) DO NOTHING`);
@@ -655,6 +645,9 @@ async function handleStripeWebhook(req, env) {
     if (!spec.cents || session.currency !== 'usd' || session.amount_total !== spec.cents ||
         session.mode !== 'payment') return err('bad_request', 'Check price and payment mode');
     const expires = planEnd(spec, now);
+    const entry = (await catalog(env)).find(p=>p.plan===plan);
+    if (!entry.enabled && !await env.DB.prepare('SELECT 1 FROM stripe_orders WHERE session_id=?').bind(session.id).first())
+        return err('disabled','Check catalog',503);
     const note = 'stripe:' + session.id;
     const mail = Boolean(env.RESEND_API_KEY && env.RESEND_FROM);
     // Deduplicate by Checkout Session as well as event. A legacy issuance
@@ -667,7 +660,7 @@ async function handleStripeWebhook(req, env) {
         env.DB.prepare(`INSERT INTO licenses
             (license_key,plan,max_machines,customer_email,email,expires_at,features,note,created_at,updated_at)
             SELECT license_key,?,?,?,?,?,?,?,datetime('now'),datetime('now') FROM stripe_orders
-            WHERE session_id=? AND license_key=?`).bind(plan, spec.default_machines, email, email,
+            WHERE session_id=? AND license_key=?`).bind(plan, entry.machines, email, email,
                 expires, JSON.stringify(spec.features), note, session.id, key),
         env.DB.prepare(`INSERT INTO stripe_events(event_id,event_type,payload,processed_at,license_key)
             VALUES (?,?,?,?,(SELECT license_key FROM stripe_orders WHERE session_id=?))
@@ -675,6 +668,8 @@ async function handleStripeWebhook(req, env) {
         env.DB.prepare(`SELECT l.license_key, l.customer_email, l.plan, l.max_machines, o.mail_pending
             FROM stripe_orders o JOIN licenses l ON l.license_key=o.license_key
             WHERE o.session_id=? AND l.revoked_at IS NULL`).bind(session.id),
+        env.DB.prepare('INSERT OR IGNORE INTO receipts SELECT ?, license_key, ?, ? FROM stripe_orders WHERE session_id=?')
+            .bind('checkout/'+session.id,session.amount_total,event.created || now,session.id),
     ]);
     const order = state.results[0];
     if (order?.mail_pending) {
@@ -776,7 +771,11 @@ async function handleAdminIssue(req, env) {
 
     const ip = req.headers.get('CF-Connecting-IP') || '0.0.0.0';
     const licenseKey = genLicenseKey();
-    const machines = max_machines ?? spec.default_machines;
+    const entry = (await catalog(env)).find(p=>p.plan===plan);
+    if (!entry.enabled) return err('disabled','Plan disabled',403);
+    const machines = max_machines ?? entry.machines;
+    if (plan==='trial' && (machines!==1 || (expires_in_days!=null && expires_in_days!==14)))
+        return err('bad_request','Trial is 14 days for one device');
     if (!Number.isSafeInteger(machines) || machines < 1 ||
         (expires_in_days != null && (!Number.isSafeInteger(expires_in_days) ||
          expires_in_days < 0 || expires_in_days > 2900000))) {
@@ -845,6 +844,8 @@ async function handleAdminRenew(req, env) {
     const row = await getLicense(env, key);
     const spec = row && PRODUCTS[licensePlan(row)];
     if (!spec?.months || row.revoked_at || !licenseExpires(row)) return err('bad_product', 'Cannot renew this key');
+    if (await env.DB.prepare("SELECT 1 FROM stripe_orders WHERE license_key=? AND session_id LIKE 'subscription/%'").bind(key).first())
+        return err('automatic','Managed by Stripe');
     const old = body.expected_expiry;
     if (old !== licenseExpires(row)) return err('conflict', 'Refresh license list', 409);
     const next = planEnd(spec, Math.max(old, Math.floor(Date.now()/1000)));
@@ -920,6 +921,7 @@ async function handleAdminList(req, env) {
     let sql =
         'SELECT license_key, plan, max_machines, customer_email, ' +
         'email, note, revoked_at, revoked_reason, expires_at, features, created_at, ' +
+        "EXISTS(SELECT 1 FROM stripe_orders o WHERE o.license_key=licenses.license_key AND o.session_id LIKE 'subscription/%') AS automatic, " +
         '(SELECT COUNT(*) FROM activations a WHERE a.license_key=licenses.license_key ' +
         'AND a.revoked_at IS NULL AND a.is_active=1) AS active_machines FROM licenses WHERE 1=1';
     const args = [];
@@ -944,6 +946,7 @@ async function handleAdminList(req, env) {
                 note: r.note,
                 revoked_at: r.revoked_at,
                 revoked_reason: r.revoked_reason,
+                automatic: !!r.automatic,
                 active_machines: r.active_machines,
                 features: licenseFeatures(r),
                 is_active: !r.revoked_at,
@@ -1148,6 +1151,7 @@ async function ensureSchema(env) {
         license_key TEXT NOT NULL UNIQUE,
         mail_pending INTEGER NOT NULL DEFAULT 0
     )`).run();
+    await billingSchema(DB);
     globalThis.__SCHEMA_OK__ = true;
 }
 
@@ -1155,7 +1159,159 @@ async function ensureSchema(env) {
 // Роутер
 // =====================================================================
 
+async function billingSchema(db) {
+    for (const sql of [
+        'catalog(plan TEXT PRIMARY KEY, machines INTEGER, enabled INTEGER)',
+        'trials(device TEXT PRIMARY KEY, license_key TEXT UNIQUE)',
+        'receipts(ref TEXT PRIMARY KEY, license_key TEXT, cents INTEGER, paid_at INTEGER)',
+        'reminders(license_key TEXT, expiry INTEGER, days INTEGER, PRIMARY KEY(license_key,expiry,days))'
+    ]) await db.prepare('CREATE TABLE IF NOT EXISTS '+sql).run();
+}
+
+async function catalog(env) {
+    const rows = (await env.DB.prepare('SELECT * FROM catalog').all()).results;
+    return Object.entries(PRODUCTS).map(([plan,spec]) => {
+        const row = rows.find(r => r.plan === plan);
+        return {plan, machines:row?.machines ?? spec.default_machines,
+            enabled:row?.enabled !== 0, cents:spec.cents || 0};
+    });
+}
+
+async function dashboard(req, env) {
+    const auth = await adminCheck(req, env);
+    if (!auth.ok) return auth.error;
+    if (req.method === 'POST') {
+        const body = await req.json().catch(()=>null);
+        if (!body || !Object.hasOwn(PRODUCTS,body.plan) || typeof body.enabled !== 'boolean'
+            || !Number.isInteger(body.machines) || body.machines<1 || body.machines>10
+            || (body.plan==='trial' && body.machines!==1)) return err('bad_request','Invalid plan');
+        await env.DB.prepare('INSERT OR REPLACE INTO catalog VALUES(?,?,?)')
+            .bind(body.plan,body.machines,Number(body.enabled)).run();
+        await adminLog(env,'catalog',null,req.headers.get('CF-Connecting-IP'),
+            {plan:body.plan, machines:body.machines, enabled:body.enabled});
+    }
+    const since = Math.floor(Date.now()/1000)-30*DAY;
+    const users = await env.DB.prepare(`SELECT count(DISTINCT l.license_key) AS active_keys,
+        count(DISTINCT NULLIF(lower(trim(coalesce(l.customer_email,l.email))),'')) AS users
+        FROM licenses l JOIN activations a ON a.license_key=l.license_key
+        WHERE l.revoked_at IS NULL AND a.is_active=1 AND a.revoked_at IS NULL AND a.last_seen>=?`)
+        .bind(since).first();
+    const revenue = await env.DB.prepare(`SELECT coalesce(sum(cents),0) AS total,
+        coalesce(sum(CASE WHEN paid_at>=? THEN cents ELSE 0 END),0) AS recent FROM receipts`)
+        .bind(since).first();
+    return ok({plans:await catalog(env), ...users, ...revenue});
+}
+
+async function trial(req, env) {
+    const body = await req.json().catch(()=>null);
+    if (typeof body?.hwid !== 'string' || body.hwid.length<16 || body.hwid.length>256)
+        return err('bad_request','Invalid device');
+    const device = await sha256Hex(body.hwid);
+    const key = genLicenseKey();
+    const now = Math.floor(Date.now()/1000);
+    if (!(await catalog(env)).find(p=>p.plan==='trial').enabled)
+        return err('disabled','Trial unavailable',403);
+    await env.DB.batch([
+        env.DB.prepare('INSERT OR IGNORE INTO trials VALUES(?,?)').bind(device,key),
+        env.DB.prepare(`INSERT INTO licenses(license_key,plan,max_machines,expires_at,features)
+            SELECT license_key,'trial',1,?,? FROM trials WHERE device=? AND license_key=?`)
+            .bind(now+14*DAY, JSON.stringify(PRODUCTS.trial.features), device, key)
+    ]);
+    const row = await env.DB.prepare('SELECT license_key FROM trials WHERE device=?').bind(device).first();
+    return handleActivate(new Request(req.url,{method:'POST',
+        body:JSON.stringify({...body,license_key:row.license_key})}), env);
+}
+
+async function reminders(env) {
+    await ensureSchema(env);
+    if (!env.RESEND_API_KEY || !env.RESEND_FROM) return 0;
+    const now = Math.floor(Date.now()/1000);
+    let count = 0;
+    for (const days of [1,3,7]) {
+        const rows = await env.DB.prepare(`SELECT license_key,expires_at,coalesce(nullif(customer_email,''),email) AS recipient
+            FROM licenses l WHERE revoked_at IS NULL AND expires_at>? AND expires_at<=?
+            AND coalesce(nullif(customer_email,''),email) LIKE '%@%'
+            AND NOT EXISTS(SELECT 1 FROM reminders r WHERE r.license_key=l.license_key
+                AND r.expiry=l.expires_at AND days=?) ORDER BY expires_at LIMIT 12`)
+            .bind(now+(days-1)*DAY,now+days*DAY,days).all();
+        for (const row of rows.results) {
+            const id = await sha256Hex([row.license_key,row.expires_at,days].join('/'));
+            try {
+                const response = await fetch('https://api.resend.com/emails',{
+                    method:'POST', headers:{Authorization:'Bearer '+env.RESEND_API_KEY,
+                        'Content-Type':'application/json','Idempotency-Key':'expiry/'+id},
+                    body:JSON.stringify({from:env.RESEND_FROM,to:row.recipient,
+                        subject:'AeroOpt · до конца периода осталось '+days+' дн.',
+                        text:'Срок ключа …'+row.license_key.slice(-4)+' до '+new Date(row.expires_at*1000).toISOString()+
+                            '. Проверьте подписку. При автопродлении повторно платить вручную не нужно.'})});
+                if (!response.ok) continue;
+                await env.DB.prepare('INSERT OR IGNORE INTO reminders VALUES(?,?,?)')
+                    .bind(row.license_key,row.expires_at,days).run();
+                count++;
+            } catch { console.warn('Reminder pending'); }
+        }
+    }
+    return count;
+}
+
+// Only the paid invoice advances access. The subscription identifies the key,
+// the invoice identifies the receipt, and an older period cannot shorten access.
+async function subscriptionInvoice(event, env, now) {
+    const invoice = event.data.object;
+    const sub = invoice.parent?.subscription_details?.subscription || invoice.subscription;
+    const line = invoice.lines?.data?.[0];
+    const price = line?.pricing?.price_details?.price || line?.price?.id;
+    const end = line?.period?.end;
+    const spec = PRODUCTS.personal_monthly;
+    if (!env.STRIPE_MONTHLY_PRICE || price!==env.STRIPE_MONTHLY_PRICE) return ok({ignored:true});
+    if (invoice.status!=='paid' || !invoice.customer_email || !invoice.id || !sub ||
+        invoice.amount_paid!==spec.cents || invoice.currency!=='usd' || invoice.lines.data.length!==1 ||
+        invoice.lines.has_more || !Number.isSafeInteger(end) || !Number.isSafeInteger(line.period.start) ||
+        end-line.period.start<27*DAY || end-line.period.start>32*DAY ||
+        !['subscription_create','subscription_cycle'].includes(invoice.billing_reason))
+        return err('bad_invoice','Check paid monthly invoice');
+    const db = env.DB;
+    const key = genLicenseKey();
+    const plan = (await catalog(env)).find(p=>p.plan==='personal_monthly');
+    const orderId = 'subscription/'+sub;
+    const existing = await db.prepare('SELECT license_key FROM stripe_orders WHERE session_id=?').bind(orderId).first();
+    if (!existing && (!plan.enabled || !env.RESEND_API_KEY || !env.RESEND_FROM))
+        return err('unavailable','Check issuance and email settings',503);
+    const [, , , receipt, state] = await db.batch([
+        db.prepare('INSERT OR IGNORE INTO stripe_orders VALUES(?,?,?,1)').bind(orderId,event.id,key),
+        db.prepare(`INSERT INTO licenses(license_key,plan,max_machines,customer_email,email,expires_at,features)
+            SELECT license_key,'personal_monthly',?,?,?,?,? FROM stripe_orders WHERE session_id=? AND license_key=?`)
+            .bind(plan.machines,invoice.customer_email,invoice.customer_email,end,JSON.stringify(spec.features),orderId,key),
+        db.prepare(`UPDATE licenses SET expires_at=max(expires_at,?),updated_at=datetime('now')
+            WHERE license_key=(SELECT license_key FROM stripe_orders WHERE session_id=?) AND revoked_at IS NULL`)
+            .bind(end,orderId),
+        db.prepare('INSERT OR IGNORE INTO receipts SELECT ?,license_key,?,? FROM stripe_orders WHERE session_id=?')
+            .bind('invoice/'+invoice.id,invoice.amount_paid,invoice.status_transitions?.paid_at || now,orderId),
+        db.prepare(`SELECT l.*,o.mail_pending FROM stripe_orders o JOIN licenses l USING(license_key)
+            WHERE session_id=?`).bind(orderId)
+    ]);
+    const order = state.results[0];
+    if (order?.mail_pending && !order.revoked_at) {
+        const sent = await sendLicenseEmail(env,order.customer_email,order.license_key,order.plan,order.max_machines,orderId);
+        if (!sent.ok) return err('mail_unavailable','Retry delivery',503);
+        await db.prepare('UPDATE stripe_orders SET mail_pending=0 WHERE session_id=?').bind(orderId).run();
+    }
+    return ok(receipt.meta.changes ? {processed:true} : {duplicate:true});
+}
+
+async function signer(req,env) {
+    if (req.headers.get('X-AeroOpt-Signature')==='Ed25519' || !env.LICENSE_HMAC_KEY?.trim()) {
+        if (!env.ED25519_PRIVATE_KEY) return null;
+        const key = await crypto.subtle.importKey('jwk',JSON.parse(env.ED25519_PRIVATE_KEY),
+            {name:'Ed25519'},false,['sign']);
+        return async payload => Buffer.from(await crypto.subtle.sign('Ed25519',key,
+            new TextEncoder().encode(canonical(payload)))).toString('base64');
+    }
+    return payload => hmacHex(env.LICENSE_HMAC_KEY,canonical(payload));
+}
+
 export default {
+    async scheduled(event,env) { await reminders(env); },
     async fetch(req, env, ctx) {
         const response = await dispatch(req, env);
         for (const [name, value] of Object.entries(corsHeadersFor(req))) {
@@ -1195,14 +1351,24 @@ async function dispatch(req, env) {
             return ok({ status: 'ok', version: env.APP_VERSION || '4.1.0' });
         }
 
-        if (['/v1/activate', '/v1/heartbeat', '/v1/run_token', '/v1/deactivate'].includes(path)
-                && !env.LICENSE_HMAC_KEY?.trim()) {
-            return err('misconfigured', 'License signing is unavailable', 503);
+        if (['/v1/trial','/v1/activate','/v1/heartbeat','/v1/run_token','/v1/deactivate'].includes(path)) {
+            const sign = await signer(req,env);
+            if (sign) env = {...env,sign};
+            else return err('misconfigured', 'License signing is unavailable', 503);
         }
         // Ленивая миграция схемы под текущую базу (один раз на изолят).
         await ensureSchema(env);
 
+        if (path==='/v1/admin/dashboard' && ['GET','POST'].includes(req.method)) return dashboard(req,env);
+        if (path==='/v1/plans' && req.method==='GET') {
+            const plans = await catalog(env);
+            return ok({plans, subscription:env.ED25519_PRIVATE_KEY && env.STRIPE_WEBHOOK_SECRET && plans.find(p=>p.plan==='personal_monthly').enabled &&
+                env.STRIPE_MONTHLY_PRICE && env.RESEND_API_KEY && env.RESEND_FROM &&
+                /^https:\/\/buy\.stripe\.com\//.test(env.MONTHLY_LINK) ? env.MONTHLY_LINK : null,
+                portal:/^https:\/\/billing\.stripe\.com\//.test(env.BILLING_PORTAL) ? env.BILLING_PORTAL : null});
+        }
         if (req.method === 'POST') {
+            if (path==='/v1/trial') return await trial(req,env);
             switch (path) {
                 case '/v1/activate':       return await handleActivate(req, env);
                 case '/v1/heartbeat':      return await handleHeartbeat(req, env);

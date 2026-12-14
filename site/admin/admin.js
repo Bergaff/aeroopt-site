@@ -137,7 +137,7 @@ function doLogin() {
     }
     setToken(t);
     errBox.style.display = "none";
-    loadList().then(showDashboard).catch(e => {
+    loadList(true).then(showDashboard).catch(e => {
         setToken("");
         errBox.textContent = `Ошибка: ${e.message}`;
         errBox.style.display = "";
@@ -160,7 +160,7 @@ async function submitIssue(e) {
     const machinesVal = document.getElementById("f-machines").value;
     const daysVal = document.getElementById("f-days").value;
     const note = document.getElementById("f-note").value.trim();
-    if (!email) return;
+    if (!email || !product) return;
 
     const body = { email, product };
     if (machinesVal) body.max_machines = parseInt(machinesVal);
@@ -193,7 +193,7 @@ async function submitIssue(e) {
 // =====================================================================
 // List
 // =====================================================================
-async function loadList() {
+async function loadList(login = false) {
     const errBox = document.getElementById("list-error");
     errBox.style.display = "none";
     const params = new URLSearchParams();
@@ -205,6 +205,7 @@ async function loadList() {
     const qs = params.toString() ? `?${params.toString()}` : "";
     try {
         const data = await adminApi("GET", `/v1/admin/list${qs}`);
+        await refreshDashboard();
         const tbody = document.getElementById("licenses-tbody");
         const empty = document.getElementById("list-empty");
         const info = document.getElementById("list-info");
@@ -223,7 +224,7 @@ async function loadList() {
         empty.style.display = "none";
         for (const l of filtered) {
             const tr = document.createElement("tr");
-            const renew = !l.revoked_at && ['personal_monthly','personal_annual'].includes(l.product)
+            const renew = !l.automatic && !l.revoked_at && ['personal_monthly','personal_annual'].includes(l.product)
                 ? `<a href="#" data-action="renew" data-expiry="${Number(l.expires_at)}" data-key="${escapeHtml(l.license_key)}">продлить</a> · ` : '';
             const actions = l.revoked_at
                 ? `<a href="#" data-action="restore" data-key="${escapeHtml(l.license_key)}">восстановить</a>`
@@ -251,6 +252,7 @@ async function loadList() {
             });
         });
     } catch (e) {
+        if (login) throw e;
         errBox.textContent = `Ошибка загрузки: ${e.message}`;
         errBox.style.display = "";
     }
@@ -299,7 +301,7 @@ async function handleAction(action, key, expiry) {
 // =====================================================================
 document.addEventListener("DOMContentLoaded", () => {
     if (getToken()) {
-        loadList().then(showDashboard).catch(() => {
+        loadList(true).then(showDashboard).catch(() => {
             setToken("");
             showLogin();
         });
@@ -323,8 +325,60 @@ document.addEventListener("DOMContentLoaded", () => {
 
 function updateTerm() {
     const field = document.getElementById("f-days");
-    field.disabled = ["personal_monthly","personal_annual"].includes(document.getElementById("f-product").value);
+    field.disabled = ["trial","personal_monthly","personal_annual"].includes(document.getElementById("f-product").value);
     if (field.disabled) field.value = "";
 }
 document.getElementById("f-product").addEventListener("change", updateTerm);
 updateTerm();
+
+async function refreshDashboard() {
+    const data = await adminApi("GET", "/v1/admin/dashboard");
+    const metrics = document.getElementById("metrics");
+    metrics.className = "metrics";
+    metrics.replaceChildren();
+    for (const [label,value] of [["Пользователи",data.users],["Активные ключи",data.active_keys],
+          ["За 30 дней","$"+(data.recent/100).toFixed(2)],["За всё время","$"+(data.total/100).toFixed(2)]]) {
+        const card = document.createElement("div");
+        const number = document.createElement("strong");
+        number.textContent = value;
+        card.append(number,label);
+        metrics.append(card);
+    }
+    const catalog = document.getElementById("catalog");
+    catalog.replaceChildren();
+    const select = document.getElementById("f-product");
+    for (const item of data.plans) {
+        const option = Array.from(select.options).find(o => o.value === item.plan);
+        option.disabled = !item.enabled;
+        const form = document.createElement("form");
+        form.className = "plan-editor";
+        const label = document.createElement("strong");
+        label.textContent = {personal_monthly:"Personal · месяц", personal_annual:"Personal · год",
+            personal:"Personal Lifetime", pro:"Pro Lifetime", trial:"Trial", edu:"Student"}[item.plan]
+            + (item.cents ? " · $"+item.cents/100 : "");
+        option.textContent = label.textContent+" ("+item.machines+" ПК)";
+        const enabled = document.createElement("input");
+        enabled.type = "checkbox";
+        enabled.checked = item.enabled;
+        const toggle = document.createElement("label");
+        toggle.append(enabled," Выдача");
+        const count = document.createElement("input");
+        Object.assign(count,{type:"number",min:1,max:10,value:item.machines,required:true,disabled:item.plan==="trial"});
+        count.setAttribute("aria-label","Число компьютеров · "+item.plan);
+        const save = document.createElement("button");
+        save.textContent = "Сохранить";
+        form.append(label,toggle,count," ПК",save);
+        form.onsubmit = async event => {
+            event.preventDefault();
+            save.disabled = true;
+            try {
+                await adminApi("POST","/v1/admin/dashboard",{plan:item.plan,enabled:enabled.checked,machines:Number(count.value)});
+                await refreshDashboard();
+            } catch (error) { alert(error.message); }
+            finally { save.disabled = false; }
+        };
+        catalog.append(form);
+    }
+    if (select.selectedOptions[0]?.disabled) select.value = Array.from(select.options).find(o=>!o.disabled)?.value || "";
+    updateTerm();
+}

@@ -195,3 +195,96 @@ test('a five dollar payment must match the monthly product', async t => {
     assert.equal(rows.results[0].plan,'personal_monthly');
     assert.ok(rows.results[0].expires_at > Date.now()/1000);
 });
+
+test('Ed25519 trial, signed offline state, no reset, strict expiry', async t=>{
+    const {generateKeyPairSync} = await import('node:crypto');
+    const {privateKey,publicKey} = generateKeyPairSync('ed25519');
+    const {post,mf} = local(t,{LICENSE_HMAC_KEY:'',
+        ED25519_PRIVATE_KEY:JSON.stringify(privateKey.export({format:'jwk'}))});
+    const hwid = randomUUID();
+    const trial = await post('trial',{hwid});
+    assert.equal(trial.ok,true,trial.message);
+    const {license_key,expires_at} = trial;
+    assert.equal(expires_at,trial.grace_until);
+    assert.ok(Math.abs(expires_at-trial.server_ts-14*86400)<5);
+    assert.equal((await post('trial',{hwid})).license_key,license_key);
+    assert.equal((await post('activate',{license_key,hwid:randomUUID()})).code,'trial_device');
+    const heartbeat = await post('heartbeat',{license_key,hwid});
+    const run_token = await post('run_token',{license_key,hwid,token:heartbeat.token});
+    const deactivate = await post('deactivate',{license_key,hwid});
+    const {spawnSync} = await import('node:child_process');
+    const py = spawnSync(process.env.PYTHON || 'python3',['-c',`
+import tempfile,sys,json,os
+from unittest.mock import patch
+sys.path.insert(0,os.getenv('AEROOPT_CLIENT','../desktop_client'))
+from license_client.license_checker import LicenseChecker as C, LicenseStatus
+data=json.load(sys.stdin)
+key=data.pop('key')
+with tempfile.TemporaryDirectory() as d, patch.object(C,'_compute_hwid',return_value=data['trial']['hwid']):
+ C.CACHE_DIR=d
+ C.STATE_FILE=d+'/test.cache'
+ c=C(public_key=key)
+ for path,obj in data.items():
+    assert c._verify_response_signature(obj,'/v1/'+path),path
+    assert not c._verify_response_signature(dict(obj,hwid='changed'),'/v1/'+path)
+ c._apply_signed_state(data['trial'])
+ assert C(public_key=key).bootstrap()==LicenseStatus.ACTIVE
+ c._proof['expires_at']+=1
+ c._save_state()
+ assert C(public_key=key)._status!=LicenseStatus.ACTIVE
+`],{input:JSON.stringify({trial,heartbeat,run_token,deactivate,
+        key:publicKey.export({format:'der',type:'spki'}).subarray(-32).toString('base64')}),encoding:'utf8'});
+    assert.equal(py.status,0,py.stderr);
+    const db = await mf.getD1Database('DB');
+    await db.prepare('UPDATE licenses SET expires_at=?').bind(Math.floor(Date.now()/1000)-1).run();
+    assert.equal((await post('trial',{hwid})).code,'expired');
+});
+
+test('subscriptions use paid periods, retain seats and never count retries twice',async t=>{
+    const messages=[];
+    const {mf,post,manage}=local(t,{STRIPE_MONTHLY_PRICE:'price_test',RESEND_API_KEY:'test',
+        RESEND_FROM:'test@example.invalid'},async req=>{messages.push(await req.json());return new Response('{}')});
+    const now=Math.floor(Date.now()/1000);
+    const bill=async (id,month,type='invoice.paid')=>{
+        const event={id:randomUUID(),type,data:{object:{id,subscription:'sub_1',customer_email:email,
+            billing_reason:month===1?'subscription_create':'subscription_cycle',
+            status:'paid',amount_paid:500,currency:'usd',lines:{data:[{price:{id:'price_test'},
+            period:{start:now+(month-1)*30*86400,end:now+month*30*86400}}]}}}};
+        const sig=createHmac('sha256',stripe).update(now+'.'+JSON.stringify(event)).digest('hex');
+        return post('stripe_webhook',event,{'stripe-signature':'t='+now+',v1='+sig});
+    };
+    assert.equal((await bill('in1',1)).processed,true);
+    const db=await mf.getD1Database('DB');
+    const first=await db.prepare('SELECT * FROM licenses').first();
+    const device={license_key:first.license_key,hwid:randomUUID()};
+    assert.equal((await post('activate',device)).ok,true);
+    assert.equal((await bill('in2',2)).processed,true);
+    assert.equal((await bill('in1',1)).duplicate,true);
+    assert.equal((await bill('in3',3,'invoice.payment_failed')).ignored,true);
+    assert.equal((await post('heartbeat',device)).expires_at,now+60*86400);
+    assert.equal(messages.length,1);
+    const stats=await manage('dashboard',{plan:'personal_monthly',machines:3,enabled:false});
+    assert.equal(stats.total,1000);
+    assert.equal(stats.users,1);
+    assert.equal(stats.active_keys,1);
+    assert.equal((await manage('issue',{email,product:'personal_monthly'})).code,'disabled');
+    assert.equal((await bill('in3',3)).processed,true);
+    assert.equal((await post('heartbeat',device)).hwid_max,2);
+    assert.equal((await post('admin/dashboard',{})).status,401);
+});
+
+test('scheduled reminders at 7, 3, 1 days are idempotent',async t=>{
+    const messages=[];
+    const {mf,manage}=local(t,{RESEND_API_KEY:'test',RESEND_FROM:email},async req=>{
+        messages.push(await req.json());return new Response('{}')});
+    await manage('issue',{email,product:'personal_monthly'});
+    const db=await mf.getD1Database('DB');
+    const worker=await mf.getWorker();
+    messages.length=0;
+    const baseTime=Math.floor(Date.now()/1000);
+    for(const n of [8,7,7,4,3,3,2,1,1,0]){
+        await db.prepare('UPDATE licenses SET expires_at=?').bind(baseTime+n*86400-60).run();
+        await worker.scheduled({cron:'*/15 * * * *'});
+    }
+    assert.equal(messages.length,3);
+});

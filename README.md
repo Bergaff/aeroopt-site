@@ -99,15 +99,7 @@ npx wrangler r2 bucket put aeroopt-site legal/terms.html --file=legal/terms.html
 - админка на сайте (`/admin/`, вход по `ADMIN_TOKEN`);
 - CLI: `node license_server/admin_cli.js ...` или
   `python generate_license.py issue --email ... --product pro`.
-Онлайн-оплата пока заглушка (покупка через sales@aeroopt.app);
-авто-выдача после оплаты заготовлена в воркере на будущее.
-
-Полная инструкция по деплою, миграции боевой базы и HMAC-секрету:
-🖱️ без терминала — [`license_server/DEPLOY_DASHBOARD.md`](license_server/DEPLOY_DASHBOARD.md)
-(через дашборд Cloudflare); через `wrangler` —
-[`license_server/DEPLOY_STEPS.md`](license_server/DEPLOY_STEPS.md).
-Справочник API: [`license_server/INTEGRATE_LICENSE.md`](license_server/INTEGRATE_LICENSE.md).
-Интеграция в десктоп: [`desktop_client/README_INTEGRATION.md`](desktop_client/README_INTEGRATION.md).
+Актуальная [инструкция Arena](license_server/ARENA.md) описывает ключи Ed25519, настройку Stripe, выдачу Trial, напоминания и проверку платежей. Предыдущие инструкции HMAC относятся к старым клиентам.
 
 Если URL воркера изменится — поправьте `API_BASE` в `site/account/portal.js`
 и `site/admin/admin.js`, а также `DEFAULT_URL` в
@@ -176,65 +168,9 @@ GitHub Releases — он даёт прямые ссылки на файлы ат
 4. Эта ссылка работает без промежуточных страниц, скачивание идёт
    с CDN GitHub (быстро).
 
-## 📌 Личный кабинет и сервер
+## Кабинет и оплата
 
-В `account/portal.js` используется endpoint `/v1/account_info`, которого ещё нет в `license_server/src/worker.js`.
-
-**Добавьте его** в воркер:
-
-```javascript
-if (path === '/v1/account_info' && req.method === 'POST') {
-    return await handleAccountInfo(req, env);
-}
-
-async function handleAccountInfo(req, env) {
-    const body = await req.json().catch(() => null);
-    if (!body?.license_key) return err('bad_request', 'license_key required');
-    const license = await env.DB.prepare(
-        'SELECT license_key, email, product, expires_at, max_hwid_count ' +
-        'FROM licenses WHERE license_key = ?'
-    ).bind(body.license_key).first();
-    if (!license) return err('not_found', 'License not found', 404);
-    const activations = await env.DB.prepare(
-        'SELECT hwid, hostname, os, app_version, first_seen, last_seen, is_active ' +
-        'FROM activations WHERE license_key = ? ORDER BY last_seen DESC'
-    ).bind(body.license_key).all();
-    const heartbeats = await env.DB.prepare(
-        'SELECT ts, app_version, runs_count FROM heartbeats ' +
-        'WHERE license_key = ? AND ts > ? ORDER BY ts DESC LIMIT 50'
-    ).bind(body.license_key, Math.floor(Date.now() / 1000) - 30 * 86400).all();
-    return ok({
-        license: {
-            key: license.license_key,
-            product: license.product,
-            expires_at: license.expires_at,
-            hwid_max: license.max_hwid_count,
-        },
-        activations: activations.results,
-        heartbeats: heartbeats.results,
-    });
-}
-```
-
-**Также добавьте CORS-разрешения** для вашего домена (если сайт и API на разных поддоменах):
-
-В `worker.js` в начало `fetch()`:
-```javascript
-const origin = req.headers.get('Origin') || '';
-const allowed = ['https://aeroopt.app', 'https://www.aeroopt.app', 'http://localhost:8788'];
-if (allowed.includes(origin)) {
-    CORS_HEADERS['Access-Control-Allow-Origin'] = origin;
-}
-```
-
-## 📌 Покупка лицензий (сейчас — заглушка)
-
-Онлайн-оплата пока не подключена. В `site/index.html` кнопки «Купить
-Personal» и «Купить Pro» ведут на `mailto:sales@aeroopt.app`: покупатель
-пишет на почту, вы выдаёте ключ вручную через админку `/admin/`.
-Когда выберете платёжную систему — заменим mailto на платёжные ссылки;
-вебхук авто-выдачи ключа после оплаты в воркере уже заготовлен
-(`/v1/stripe_webhook`, сейчас «спящий»).
+В /account/ владелец ключа может освободить место для другого компьютера. Подписками управляет Stripe Customer Portal. Платёжная ссылка появляется, когда сервер настроен. [Подготовка подписок и проверка панели](license_server/ARENA.md).
 
 ## 📌 Проверка перед запуском
 
@@ -244,7 +180,7 @@ Personal» и «Купить Pro» ведут на `mailto:sales@aeroopt.app`: �
 - [ ] Все ссылки на страницах работают
 - [ ] Формы в личном кабинете не падают
 - [ ] Скачивание бинарников работает (если залили в R2)
-- [ ] Кнопки покупки ведут на sales@aeroopt.app (онлайн-оплата позже)
+- [ ] Пройдены тестовая покупка, повторное событие, продление и отмена
 - [ ] License-сервер отвечает на `/v1/account_info`
 - [ ] `API_BASE` в `portal.js` указывает на правильный URL
 
@@ -261,7 +197,7 @@ Personal» и «Купить Pro» ведут на `mailto:sales@aeroopt.app`: �
 
 Версия сайта находится в site/. Перед запуском продаж разверните совместимый Worker из license_server/, настройте [почту и уведомления Telegram](mail-alerts/README.md), проверьте получение ключа и обновите статус приёма заявок на главной странице.
 
-В панели администратора выберите personal_monthly ($5) или personal_annual ($49). После подтверждения оплаты продлите существующий ключ кнопкой «продлить». Повторная выдача создаст другой ключ. Автоматического списания нет. API POST /v1/admin/renew принимает license_key и expected_expiry (текущее время окончания в секундах Unix). Устаревший запрос вернёт 409. Идентификаторы personal ($99) и pro ($299) сохранены. Для Stripe Checkout укажите metadata.product и разовый платёж в USD строго на сумму тарифа без скидок и дополнительных сборов. Webhook выдаёт новый ключ, продление выполняет администратор.
+Месячный Personal доступен как разовая покупка или подписка. Ручное продление действует только для разовых срочных ключей. Вызов POST /v1/admin/renew принимает license_key и expected_expiry в секундах Unix. Повтор устаревшего запроса возвращает 409.
 
 Проверка в тестовой базе — запустите npm test в license_server/. Для проверки вручную выдайте тестовый персональный месячный ключ на два устройства, запишите дату, продлите один раз и проверьте новую дату на том же ключе.
 
