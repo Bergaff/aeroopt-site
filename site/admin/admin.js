@@ -223,6 +223,8 @@ async function loadList() {
         empty.style.display = "none";
         for (const l of filtered) {
             const tr = document.createElement("tr");
+            const renew = !l.revoked_at && ['personal_monthly','personal_annual'].includes(l.product)
+                ? `<a href="#" data-action="renew" data-expiry="${Number(l.expires_at)}" data-key="${escapeHtml(l.license_key)}">продлить</a> · ` : '';
             const actions = l.revoked_at
                 ? `<a href="#" data-action="restore" data-key="${escapeHtml(l.license_key)}">восстановить</a>`
                 : `<a href="#" data-action="revoke" data-key="${escapeHtml(l.license_key)}">отозвать</a>`;
@@ -235,7 +237,7 @@ async function loadList() {
                 <td>${fmtDate(l.issued_at)}</td>
                 <td>${l.expires_at ? fmtDate(l.expires_at) : "бессрочно"}</td>
                 <td>${escapeHtml(l.note || "")}</td>
-                <td>${actions} · <a href="#" data-action="note" data-key="${escapeHtml(l.license_key)}">прим.</a></td>
+                <td>${renew}${actions} · <a href="#" data-action="note" data-key="${escapeHtml(l.license_key)}">прим.</a></td>
             `;
             tbody.appendChild(tr);
         }
@@ -245,7 +247,7 @@ async function loadList() {
                 e.preventDefault();
                 const action = a.getAttribute("data-action");
                 const key = a.getAttribute("data-key");
-                handleAction(action, key);
+                handleAction(action, key, Number(a.dataset.expiry));
             });
         });
     } catch (e) {
@@ -254,7 +256,15 @@ async function loadList() {
     }
 }
 
-async function handleAction(action, key) {
+async function handleAction(action, key, expiry) {
+    if (action === "renew") {
+        if (!confirm("Продлить этот ключ на один оплаченный период?")) return;
+        try {
+            await adminApi("POST", "/v1/admin/renew", {license_key:key, expected_expiry:expiry});
+            loadList();
+        } catch (e) { alert(e.message); }
+        return;
+    }
     if (action === "revoke") {
         const reason = prompt("Причина отзыва (необязательно):", "");
         if (reason === null) return;
@@ -310,3 +320,11 @@ document.addEventListener("DOMContentLoaded", () => {
         loadList();
     });
 });
+
+function updateTerm() {
+    const field = document.getElementById("f-days");
+    field.disabled = ["personal_monthly","personal_annual"].includes(document.getElementById("f-product").value);
+    if (field.disabled) field.value = "";
+}
+document.getElementById("f-product").addEventListener("change", updateTerm);
+updateTerm();

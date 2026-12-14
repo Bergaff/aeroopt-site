@@ -22,7 +22,7 @@ generate_license.py — выдача лицензий AeroOpt через сер�
     python generate_license.py list                      # список ключей
     python generate_license.py revoke AERO-XXXX-... --reason "возврат"
 
-Продукты: personal (2 машины), pro (3 машины), edu (1 машина), trial (14 дней).
+Продукты: personal_monthly, personal_annual, personal (2 машины), pro (3 машины), edu (1 машина), trial (14 дней).
 Сервер сам генерирует ключ формата AERO-XXXX-XXXX-XXXX-XXXX, считает срок,
 сохраняет в D1 и (если настроен Resend) отправляет ключ на email.
 """
@@ -129,7 +129,7 @@ def main():
     pi = sub.add_parser("issue", help="выдать новый ключ")
     pi.add_argument("--email", required=True)
     pi.add_argument("--product", default="personal",
-                    choices=["personal", "pro", "edu", "trial"])
+                    choices=["personal_monthly", "personal_annual", "personal", "pro", "edu", "trial"])
     pi.add_argument("--max-machines", type=int, default=0)
     pi.add_argument("--expires-days", type=int, default=None,
                     help="срок действия в днях (по умолчанию по продукту)")

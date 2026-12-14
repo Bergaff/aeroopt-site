@@ -1,0 +1,7 @@
+name = "aeroopt-mail-alerts"
+main = "worker.mjs"
+compatibility_date = "2025-01-01"
+workers_dev = false
+
+[vars]
+DOMAIN = "aeroopt.app"

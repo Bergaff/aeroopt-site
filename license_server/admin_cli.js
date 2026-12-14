@@ -142,7 +142,7 @@ async function cmdIssue(args) {
         process.exit(1);
     }
     const product = String(args.product).toLowerCase();
-    const validProducts = ['personal', 'pro', 'edu', 'trial'];
+    const validProducts = ['personal_monthly', 'personal_annual', 'personal', 'pro', 'edu', 'trial'];
     if (!validProducts.includes(product)) {
         console.error(`❌ --product должен быть одним из: ${validProducts.join(', ')}`);
         process.exit(1);
@@ -270,7 +270,7 @@ function help() {
 AeroOpt admin CLI — управление лицензиями.
 
 Команды:
-  issue  --email <e> --product <personal|pro|edu|trial>
+  issue  --email <e> --product <personal_monthly|personal_annual|personal|pro|edu|trial>
           [--max-machines N] [--expires-days D] [--note "..."]  выдать ключ
   list   [--product <p>] [--active-only]        список ключей
           [--limit N] [--offset N]

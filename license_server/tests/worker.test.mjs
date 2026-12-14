@@ -22,9 +22,9 @@ function local(t, overrides = {}, outboundService = () => Response.error()) {
         return {status: response.status, headers: response.headers, ...await response.json()};
     };
     const manage = (path, data) => post('admin/' + path, data, {'X-Admin-Token': admin});
-    const payment = (id, status, type = 'checkout.session.completed', session = 'cs_example') => {
+    const payment = (id, status, type = 'checkout.session.completed', session = 'cs_example', options = {}) => {
         const event = {id, type, data: {object: {id: session, payment_status: status,
-            customer_email: email, metadata: {product: 'pro'}}}};
+            customer_email: email, metadata: {product: 'pro'}, currency:'usd', mode:'payment', amount_total:29900, ...options}}};
         const ts = Math.floor(Date.now()/1000);
         const sig = createHmac('sha256', stripe).update(ts + '.' + JSON.stringify(event)).digest('hex');
         return post('stripe_webhook', event, {'stripe-signature': 't='+ts+',v1='+sig});
@@ -151,4 +151,47 @@ for route, response in data.items():
     assert client._verify_response_signature(response, "/v1/"+route), route
 `], {input: JSON.stringify({signing, activate, heartbeat, run_token, deactivate}), encoding:'utf8'});
     assert.equal(py.status, 0, py.stderr || String(py.error));
+});
+
+test('calendar licences keep the same key and cannot renew twice on retry', async t => {
+    const {manage,post} = local(t);
+    for (const [product,min,max] of [['personal_monthly',28,31],['personal_annual',365,366]]) {
+        const issued = await manage('issue',{product,email});
+        assert.equal(issued.ok,true,issued.message);
+        const {license_key,expires_at} = issued;
+        const request = {license_key,expected_expiry:expires_at};
+        const renewed = await manage('renew',request);
+        assert.equal(renewed.ok,true,renewed.message);
+        const days = (renewed.expires_at-expires_at)/86400;
+        assert.ok(days>=min && days<=max);
+        assert.equal((await manage('renew',request)).code,'conflict');
+        const active = await post('activate',{license_key,hwid:randomUUID()});
+        assert.equal(active.expires_at,renewed.expires_at);
+        assert.equal(active.hwid_max,2);
+        await manage('revoke',{license_key});
+        assert.equal((await manage('renew',{license_key,expected_expiry:renewed.expires_at})).ok,false);
+        assert.equal((await manage('issue',{product,email,expires_in_days:0})).ok,false);
+    }
+});
+
+test('UTC period ends clamp in February and preserve time', async () => {
+    const {planEnd} = await import('../src/worker.js');
+    const ts = date => Date.parse(date + 'T13:40:00Z') / 1000;
+    assert.equal(planEnd({months:1}, ts('2028-01-31')), ts('2028-02-29'));
+    assert.equal(planEnd({months:12}, ts('2028-02-29')), ts('2029-02-28'));
+});
+
+test('a five dollar payment must match the monthly product', async t => {
+    const {payment,mf} = local(t);
+    const buy = product => payment(randomUUID(),'paid','checkout.session.completed',randomUUID(),
+        {metadata:{product},amount_total:500});
+    for (const product of ['personal','pro','personal_annual',undefined]) {
+        assert.equal((await buy(product)).ok,false);
+    }
+    assert.equal((await buy('personal_monthly')).processed,true);
+    const db = await mf.getD1Database('DB');
+    const rows = await db.prepare('SELECT plan, expires_at FROM licenses').all();
+    assert.equal(rows.results.length,1);
+    assert.equal(rows.results[0].plan,'personal_monthly');
+    assert.ok(rows.results[0].expires_at > Date.now()/1000);
 });

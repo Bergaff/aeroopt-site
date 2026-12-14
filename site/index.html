@@ -38,7 +38,7 @@
                 подъёмной силы к сопротивлению максимально. Карта давления покажет,
                 как распределяется нагрузка по поверхности крыла.
             </p>
-            <p><a href="/docs/quickstart">Построить первую поляру по инструкции</a></p>
+            <p><a href="/docs/quickstart">Построить первую поляру по инструкции</a> · <a href="#pricing">Personal за $5 в месяц</a></p>
         </section>
 
         <hr>
@@ -110,66 +110,53 @@
 
         <hr>
 
+        <section id="flow">
+            <h2>Где поток ускоряется у крыла?</h2>
+            <p>Откройте Results → Flow Visualization. Выберите Velocity для карты скорости,
+                Pressure для статического давления или DynamicPressure для скоростного напора.
+                Переключитесь на сечение, чтобы увидеть поток за крылом.</p>
+            <figure>
+                <a href="flow-example.png"><img src="flow-example.png" loading="lazy"
+                    alt="AeroOpt Arena с картой скоростного напора на крыле и цветовой шкалой"></a>
+                <figcaption>Крыло NACA 0012 в Arena. Пример интерфейса на промежуточной итерации SU2.
+                    Расчёт ещё не сошёлся.</figcaption>
+            </figure>
+            <p>Для оценки нагрузки на лонжерон используйте давление на выделенной поверхности крыла.
+                В разделе прочности можно сравнить материалы и посмотреть эпюры поперечной силы,
+                изгибающего момента и прогиба. Методика и ограничения доступны по F1
+                и в <a href="https://github.com/Bergaff/su2_app/blob/arena/01a07108-su2-app/docs/manual.md#fields">руководстве Arena</a>.</p>
+        </section>
+
+        <hr>
+
         <section id="pricing">
-            <h2>Цены</h2>
-
-            <table class="pricing">
-                <thead>
-                    <tr>
-                        <th></th>
-                        <th>Personal</th>
-                        <th>Pro</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    <tr>
-                        <td>Цена</td>
-                        <td>$99, разово</td>
-                        <td>$299, разово</td>
-                    </tr>
-                    <tr>
-                        <td>Количество машин</td>
-                        <td>2</td>
-                        <td>3</td>
-                    </tr>
-                    <tr>
-                        <td>Обновления</td>
-                        <td>4.x</td>
-                        <td>4.x и 5.x</td>
-                    </tr>
-                    <tr>
-                        <td>Поддержка</td>
-                        <td>Email</td>
-                        <td>Приоритет</td>
-                    </tr>
-                    <tr>
-                        <td>Adjoint-оптимизация</td>
-                        <td>Нет</td>
-                        <td>Да, в 5.x</td>
-                    </tr>
-                    <tr>
-                        <td></td>
-                        <td><a href="mailto:sales@aeroopt.app?subject=Покупка%20Personal%20(AeroOpt)" class="btn">Купить Personal</a></td>
-                        <td><a href="mailto:sales@aeroopt.app?subject=Покупка%20Pro%20(AeroOpt)" class="btn">Купить Pro</a></td>
-                    </tr>
-                </tbody>
-            </table>
-
-            <p class="note">
-                <strong>Как купить.</strong>
-                Онлайн-оплата скоро появится. Пока напишите на
-                <a href="mailto:sales@aeroopt.app">sales@aeroopt.app</a>
-                с указанием плана (Personal или Pro) — мы пришлем реквизиты
-                и лицензионный ключ вручную в течение рабочего дня.
-                Ключ активирует приложение сразу после получения.
-            </p>
-
-            <p class="note">
-                <strong>Для студентов и преподавателей.</strong>
-                Лицензия бесплатна при наличии академического email. Напишите на
-                <a href="mailto:edu@aeroopt.app">edu@aeroopt.app</a> с вашим
-                университетским адресом и кратким описанием задачи.
-            </p>
+            <h2 id="Pricing">Тарифы AeroOpt</h2>
+            <div class="monthly">
+                <h3>Personal</h3>
+                <p><strong>$5</strong> в месяц</p>
+                <p>Для одного пользователя на двух компьютерах. Обновления 4.x и поддержка по почте.</p>
+                <a href="#order">Как получить ключ</a>
+            </div>
+            <dl class="plans">
+                <dt>Trial <strong>Бесплатно</strong></dt>
+                <dd>14 дней на одном компьютере для знакомства с программой.</dd>
+                <dt>Student <strong>Бесплатно</strong></dt>
+                <dd>Один компьютер для некоммерческой учёбы. Нужна академическая почта.</dd>
+                <dt>Personal Annual <strong>$49 в год</strong></dt>
+                <dd>Те же условия, что у Personal. Экономия $11 за 12 месяцев.</dd>
+                <dt>Personal Lifetime <strong>$99, разово</strong></dt>
+                <dd>Бессрочный доступ к 4.x на двух компьютерах. Поддержка по почте.</dd>
+                <dt>Pro Lifetime <strong>$299, разово</strong></dt>
+                <dd>Бессрочный доступ к 4.x и 5.x на трёх компьютерах. Приоритетная поддержка.</dd>
+            </dl>
+            <p>Цены указаны в долларах США. Месяц или год отсчитывается от выдачи ключа.
+                Продление вручную на тот же ключ. Автоматических списаний нет.</p>
+            <h3 id="order">Как получить ключ</h3>
+            <p>Приём заявок пока закрыт. После подключения почты укажите выбранный тариф
+                в письме на <a href="mailto:sales@aeroopt.app">sales@aeroopt.app</a>.
+                Для Student используйте <a href="mailto:edu@aeroopt.app">edu@aeroopt.app</a>.
+                Не отправляйте данные карты или ключ лицензии.</p>
+            <p><a href="/legal/terms">Условия лицензирования</a> · <a href="#download">Установка</a></p>
         </section>
 
         <hr>
@@ -177,7 +164,7 @@
         <section id="download">
             <h2>Как получить AeroOpt</h2>
             <p>
-                Чтобы получить ссылку на установщик, напишите
+                После подключения почты для получения ссылки на установщик напишите
                 <a href="mailto:support@aeroopt.app?subject=AeroOpt%20Installer">support@aeroopt.app</a>.
                 Укажите вашу операционную систему и нужную версию AeroOpt.
             </p>
@@ -232,13 +219,9 @@
             </p>
             <p class="note">
                 <strong>Лицензирование.</strong>
-                AeroOpt — платная программа. Купите ключ за $99 (Personal)
-                или $299 (Pro). Студентам — бесплатно.
-                После активации ключа можно работать без интернета
-                <strong>до 30 дней</strong>. Это удобно для поездок,
-                работы в зонах без Wi-Fi и для экспедиций.
-                Через 30 дней AeroOpt автоматически свяжется с сервером
-                лицензий и продолжит работу.
+                В меню «Лицензия → Тарифы AeroOpt» можно сравнить планы без интернета.
+                После активации программа может работать офлайн до 60 дней с последней
+                успешной проверки с учётом срока действия ключа.
             </p>
         </section>
 
@@ -246,6 +229,7 @@
 
         <section id="contact">
             <h2>Связь</h2>
+            <p>Почта @aeroopt.app готовится к запуску. Пока письма не доставляются.</p>
             <ul class="contact">
                 <li>Поддержка и баги: <a href="mailto:support@aeroopt.app">support@aeroopt.app</a></li>
                 <li>Запросы на образовательные лицензии: <a href="mailto:edu@aeroopt.app">edu@aeroopt.app</a></li>
@@ -263,7 +247,7 @@
                 <a href="/legal/privacy">Политика конфиденциальности</a>
             </p>
             <p class="copyright">
-                © 2025 AeroOpt. SU2 разрабатывается Stanford University и
+                © 2026 AeroOpt. SU2 разрабатывается Stanford University и
                 сообществом под лицензией LGPL.
             </p>
         </footer>

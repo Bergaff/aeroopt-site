@@ -56,9 +56,11 @@
                             <td>Продукт</td>
                             <td>
                                 <select id="f-product" style="padding: 4px 6px; border: 1px solid var(--ink); background: var(--bg); color: var(--ink); font-family: inherit; font-size: 14px;">
-                                    <option value="personal">Personal (2 машины)</option>
-                                    <option value="pro">Pro (3 машины)</option>
-                                    <option value="edu">Educational (1 машина)</option>
+                                    <option value="personal_monthly">Personal · месяц</option>
+                    <option value="personal_annual">Personal · год</option>
+                    <option value="personal">Personal Lifetime (2 машины)</option>
+                                    <option value="pro">Pro Lifetime (3 машины)</option>
+                                    <option value="edu">Student (1 машина)</option>
                                     <option value="trial">Trial (1 машина, 14 дней)</option>
                                 </select>
                             </td>
@@ -66,7 +68,7 @@
                         <tr>
                             <td>Число машин</td>
                             <td>
-                                <input type="number" id="f-machines" min="1" max="10" value="1"
+                                <input type="number" id="f-machines" min="1" max="10"
                                     style="width: 80px; padding: 4px 6px; border: 1px solid var(--ink); background: var(--bg); color: var(--ink); font-family: inherit; font-size: 14px;">
                                 (если пусто — берётся дефолт для продукта)
                             </td>
@@ -77,7 +79,7 @@
                                 <input type="number" id="f-days" min="1" max="3650"
                                     placeholder="по продукту"
                                     style="width: 120px; padding: 4px 6px; border: 1px solid var(--ink); background: var(--bg); color: var(--ink); font-family: inherit; font-size: 14px;">
-                                дней (пусто = по продукту: trial — 14 дней, остальные — бессрочно)
+                                дней. Для месяца и года срок задаётся автоматически. Trial по умолчанию действует 14 дней.
                             </td>
                         </tr>
                         <tr>
@@ -107,6 +109,8 @@
                     style="width: 240px; padding: 4px 6px; border: 1px solid var(--ink); background: var(--bg); color: var(--ink); font-family: inherit; font-size: 14px;">
                 <select id="filter-product" style="padding: 4px 6px; border: 1px solid var(--ink); background: var(--bg); color: var(--ink); font-family: inherit; font-size: 14px; margin-left: 4px;">
                     <option value="">Все продукты</option>
+                    <option value="personal_monthly">Personal · месяц</option>
+                    <option value="personal_annual">Personal · год</option>
                     <option value="personal">personal</option>
                     <option value="pro">pro</option>
                     <option value="edu">edu</option>

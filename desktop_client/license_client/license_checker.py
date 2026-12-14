@@ -525,9 +525,11 @@ class LicenseChecker:
             self._status = LicenseStatus.NO_KEY
             return self._status
 
-        elapsed = time.time() - self._last_check_ts
-        if elapsed < self.CHECK_INTERVAL and self._status in (
-                LicenseStatus.ACTIVE, LicenseStatus.GRACE):
+        now = time.time()
+        fresh = now - self._last_check_ts < self.CHECK_INTERVAL
+        # A calendar month may end before the regular 30-day heartbeat.
+        if (fresh and (not self._expires_at or now < self._expires_at)
+                and self._status in (LicenseStatus.ACTIVE, LicenseStatus.GRACE)):
             return self._offline_status()
 
         result = self._online_call("/v1/heartbeat")
@@ -674,7 +676,10 @@ class LicenseChecker:
             except Exception:
                 pass
         if self._product:
-            result += f" · {self._product}"
+            names = {"personal_monthly": "Personal Monthly", "personal_annual": "Personal Annual",
+                     "personal": "Personal Lifetime", "pro": "Pro Lifetime",
+                     "edu": "Student", "trial": "Trial"}
+            result += " · " + names.get(self._product, self._product)
         return result
 
     def get_activation_info(self) -> dict:

@@ -98,9 +98,10 @@ function formatDate(unix) {
 
 function productName(p) {
     return {
-        personal: "Personal",
-        pro: "Pro",
-        edu: "Educational",
+        personal_monthly: "Personal Monthly", personal_annual: "Personal Annual",
+        trial: "Trial", personal: "Personal Lifetime",
+        pro: "Pro Lifetime",
+        edu: "Student",
     }[p] || p || "—";
 }
 

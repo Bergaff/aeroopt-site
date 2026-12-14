@@ -61,9 +61,13 @@ if (typeof globalThis.Buffer === 'undefined') {
 
 // Срок подписки по продуктам (для покупок и trial). null = бессрочно.
 const PRODUCTS = {
-    personal: { default_machines: 2, duration_days: null,
+    personal_monthly: { default_machines: 2, months: 1, cents: 500,
+        features: ['basic', 'sweep', 'optimization'] },
+    personal_annual: { default_machines: 2, months: 12, cents: 4900,
+        features: ['basic', 'sweep', 'optimization'] },
+    personal: { default_machines: 2, duration_days: null, cents: 9900,
                features: ['basic', 'sweep', 'optimization'] },
-    pro:      { default_machines: 3, duration_days: null,
+    pro:      { default_machines: 3, duration_days: null, cents: 29900,
                features: ['basic', 'sweep', 'optimization', 'rans', 'gpu'] },
     edu:      { default_machines: 1, duration_days: null,
                features: ['basic', 'sweep', 'optimization', 'rans'] },
@@ -591,7 +595,7 @@ async function handleAccountInfo(req, env) {
  *   Developers → Webhooks → Add endpoint:
  *     URL:           https://<воркер>.workers.dev/v1/stripe_webhook
  *     Events: checkout.session.completed, checkout.session.async_payment_succeeded
- *   На Checkout Session укажите metadata.product = personal или pro.
+ *   На Checkout Session укажите metadata.product = personal, pro, personal_monthly или personal_annual.
  * Секрет подписи (whsec_...) → wrangler secret put STRIPE_WEBHOOK_SECRET
  */
 async function handleStripeWebhook(req, env) {
@@ -642,13 +646,15 @@ async function handleStripeWebhook(req, env) {
         return ok({ignored: true});
     }
     const email = session.customer_details?.email || session.customer_email;
-    const plan = String(session.metadata?.product || session.metadata?.plan || 'personal').toLowerCase();
+    const plan = String(session.metadata?.product || session.metadata?.plan || '').toLowerCase();
     if (!session.id || !email || !Object.hasOwn(PRODUCTS, plan)) {
         return err('bad_request', 'Check checkout session, email and product');
     }
     const spec = PRODUCTS[plan];
     const key = genLicenseKey();
-    const expires = spec.duration_days ? now + spec.duration_days * DAY : null;
+    if (!spec.cents || session.currency !== 'usd' || session.amount_total !== spec.cents ||
+        session.mode !== 'payment') return err('bad_request', 'Check price and payment mode');
+    const expires = planEnd(spec, now);
     const note = 'stripe:' + session.id;
     const mail = Boolean(env.RESEND_API_KEY && env.RESEND_FROM);
     // Deduplicate by Checkout Session as well as event. A legacy issuance
@@ -683,7 +689,7 @@ async function handleStripeWebhook(req, env) {
 }
 
 async function sendLicenseEmail(env, to, key, product, machines, idempotencyKey) {
-    const productName = { personal: 'Personal', pro: 'Pro', edu: 'Educational', trial: 'Trial' }[product] || product;
+    const productName = { personal_monthly: 'Personal Monthly', personal_annual: 'Personal Annual', personal: 'Personal Lifetime', pro: 'Pro Lifetime', edu: 'Student', trial: 'Trial' }[product] || product;
     return fetch('https://api.resend.com/emails', {
         method: 'POST',
         headers: {
@@ -776,9 +782,9 @@ async function handleAdminIssue(req, env) {
          expires_in_days < 0 || expires_in_days > 2900000))) {
         return err('bad_request', 'Invalid machine count or duration');
     }
-    const days = expires_in_days != null ? Number(expires_in_days) : spec.duration_days;
+    if (spec.months && expires_in_days != null) return err('bad_request', 'Fixed calendar term');
     const now = Math.floor(Date.now() / 1000);
-    const expiresAt = days && Number.isFinite(days) ? now + days * DAY : null;
+    const expiresAt = planEnd(spec, now, expires_in_days);
     const features = JSON.stringify(spec.features);
 
     try {
@@ -818,6 +824,37 @@ async function handleAdminIssue(req, env) {
         note: note || null,
         email_status: emailStatus,
     });
+}
+
+// Calendar anniversary in UTC, clamped to the last day of the target month.
+export function planEnd(spec, now, days = spec.duration_days) {
+    if (!spec.months) return days ? now + days * DAY : null;
+    const date = new Date(now * 1000);
+    const day = date.getUTCDate();
+    date.setUTCMonth(date.getUTCMonth() + spec.months + 1, 0);
+    date.setUTCDate(Math.min(day, date.getUTCDate()));
+    return date.getTime() / 1000;
+}
+
+async function handleAdminRenew(req, env) {
+    const auth = await adminCheck(req, env);
+    if (!auth.ok) return auth.error;
+    const body = await req.json().catch(() => null);
+    const key = String(body?.license_key || '').trim().toUpperCase();
+    if (!key || !Number.isSafeInteger(body.expected_expiry)) return err('bad_request', 'Key and expiry required');
+    const row = await getLicense(env, key);
+    const spec = row && PRODUCTS[licensePlan(row)];
+    if (!spec?.months || row.revoked_at || !licenseExpires(row)) return err('bad_product', 'Cannot renew this key');
+    const old = body.expected_expiry;
+    if (old !== licenseExpires(row)) return err('conflict', 'Refresh license list', 409);
+    const next = planEnd(spec, Math.max(old, Math.floor(Date.now()/1000)));
+    const result = await env.DB.prepare(
+        "UPDATE licenses SET expires_at=?, updated_at=datetime('now') WHERE license_key=? AND revoked_at IS NULL AND expires_at=?"
+    ).bind(next, key, old).run();
+    if (!result.meta.changes) return err('conflict', 'Refresh license list', 409);
+    await adminLog(env, 'renew', key, req.headers.get('CF-Connecting-IP') || '0.0.0.0',
+        {previous: old, expires_at: next});
+    return ok({expires_at: next});
 }
 
 async function handleAdminRevoke(req, env) {
@@ -1174,6 +1211,7 @@ async function dispatch(req, env) {
                 case '/v1/check_update':   return await handleCheckUpdate(req, env);
                 case '/v1/account_info':   return await handleAccountInfo(req, env);
                 case '/v1/stripe_webhook': return await handleStripeWebhook(req, env);
+                case '/v1/admin/renew':    return await handleAdminRenew(req, env);
                 case '/v1/admin/issue':    return await handleAdminIssue(req, env);
                 case '/v1/admin/revoke':   return await handleAdminRevoke(req, env);
                 case '/v1/admin/restore':  return await handleAdminRestore(req, env);
