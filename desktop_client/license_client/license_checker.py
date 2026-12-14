@@ -69,12 +69,9 @@ class LicenseStatus(Enum):
     INVALID = "invalid"           # ключ не найден / подпись не сошлась
     NO_KEY = "no_key"
     NETWORK_ERROR = "network_error"
-    # Алиасы для совместимости со старым UI (маппятся на базовые статусы):
-    # trial — это активная лицензия с expires_at; revoked/hwid_limit —
-    # частные случаи INVALID, но с отдельными текстами в get_status_text.
     TRIAL = "active"
-    REVOKED = "invalid"
-    HWID_LIMIT = "invalid"
+    REVOKED = "revoked"
+    HWID_LIMIT = "hwid_limit"
 
 
 # Поля, которые подписывает сервер. БЕЛЫЙ СПИСОК + сортировка ключей —
@@ -266,6 +263,8 @@ class LicenseChecker:
                 if isinstance(data, dict):
                     return data
         except HTTPError as e:
+            if 500 <= e.code < 600:
+                return None  # временная недоступность сервиса
             # Тело ошибки тоже JSON ({ok:false, code, message})
             try:
                 data = json.loads(e.read().decode("utf-8"))
@@ -283,13 +282,26 @@ class LicenseChecker:
     # =====================================================================
     # ПРОВЕРКА ПОДПИСИ ОТВЕТА
     # =====================================================================
-    def _verify_response_signature(self, data: dict) -> bool:
+    def _verify_response_signature(self, data: dict, path: str = "") -> bool:
         """Проверяет HMAC подпись ответа сервера по каноническому JSON."""
         sig = data.get("signature", "")
         if not sig:
             return False
         payload = {"server_ts": data.get("server_ts")}
-        for f in _SIGNED_FIELDS:
+        fields = _SIGNED_FIELDS
+        if path == "/v1/run_token":
+            fields = ("license_key", "hwid", "run_token", "ttl_seconds")
+            ttl, ts = data.get("ttl_seconds"), data.get("server_ts")
+            if (not data.get("run_token") or not isinstance(ttl, int) or ttl <= 0
+                    or not isinstance(ts, int) or not -300 <= time.time() - ts < ttl):
+                return False
+        elif path == "/v1/deactivate":
+            fields = ("license_key", "hwid", "deactivated")
+            if data.get("deactivated") is not True:
+                return False
+        elif data.get("status") not in ("active", "grace", "expired"):
+            return False
+        for f in fields:
             if f == "server_ts":
                 continue
             if f in data:
@@ -346,7 +358,7 @@ class LicenseChecker:
             return {"ok": False, "network": False,
                     "code": "hwid_mismatch",
                     "message": "Ответ сервера относится к другой машине"}
-        if not self._verify_response_signature(data):
+        if data.get("license_key") != self.license_key or not self._verify_response_signature(data, path):
             return {"ok": False, "network": False,
                     "code": "bad_signature",
                     "message": "Подпись ответа сервера неверна"}
@@ -359,10 +371,16 @@ class LicenseChecker:
         """Статус по локальному кэшу, когда сервер недоступен."""
         now = time.time()
         # Кэш протух (60 дней без контакта)
-        if now - self._last_check_ts > self.OFFLINE_GRACE:
+        if (now - self._last_check_ts > self.OFFLINE_GRACE
+                or (self._offline_until and now >= self._offline_until)):
             self._status = LicenseStatus.NETWORK_ERROR
             return self._status
 
+        if self._status in (LicenseStatus.ACTIVE, LicenseStatus.GRACE) and (
+                self._expires_at and now >= self._expires_at):
+            self._status = (LicenseStatus.GRACE if self._grace_until and now < self._grace_until
+                            else LicenseStatus.EXPIRED)
+            return self._status
         if self._status == LicenseStatus.ACTIVE:
             return LicenseStatus.ACTIVE
         if self._status == LicenseStatus.GRACE:
@@ -383,7 +401,7 @@ class LicenseChecker:
                     "Достигнут лимит машин. Отвяжите старую машину в личном "
                     "кабинете https://aeroopt.app/account или в меню "
                     "«Лицензия → Отвязать эту машину» на старом ПК.")
-        if code in ("not_bound", "deactivated"):
+        if code in ("not_bound", "deactivated", "not_active"):
             return LicenseStatus.INVALID, "Эта машина не привязана к ключу (или привязка снята)."
         if code in ("bad_signature", "hwid_mismatch"):
             return LicenseStatus.INVALID, "Ошибка проверки ответа сервера лицензий."
@@ -510,7 +528,7 @@ class LicenseChecker:
         elapsed = time.time() - self._last_check_ts
         if elapsed < self.CHECK_INTERVAL and self._status in (
                 LicenseStatus.ACTIVE, LicenseStatus.GRACE):
-            return self._status
+            return self._offline_status()
 
         result = self._online_call("/v1/heartbeat")
         if result["ok"]:
@@ -523,16 +541,7 @@ class LicenseChecker:
         # Сервер ответил ошибкой
         status, _msg = self._map_server_error(
             result.get("code", ""), result.get("message", ""))
-        # not_bound/deactivated — могла быть рассинхронизация: даём
-        # офлайн-грейс, если кэш был активен.
-        if result.get("code") in ("not_bound", "deactivated", "bad_token"):
-            if self._status in (LicenseStatus.ACTIVE, LicenseStatus.GRACE):
-                return self._offline_status()
         self._status = status
-        if status == LicenseStatus.EXPIRED and self._last_check_ts:
-            # сервер говорит «истекла» — проверим grace по дате
-            if self._grace_until and time.time() < self._grace_until:
-                self._status = LicenseStatus.GRACE
         self._save_state()
         return self._status
 
@@ -540,8 +549,7 @@ class LicenseChecker:
         """Активирует лицензионный ключ: POST /v1/activate (привязка HWID
         на сервере). Возвращает (ok, message)."""
         self.license_key = key.strip().upper()
-        print(f"[LicenseChecker] activate() key={self.license_key} "
-              f"server={self._server_url}")
+        print(f"[LicenseChecker] activate() server={self._server_url}")
 
         result = self._online_call("/v1/activate")
         if result["ok"]:
@@ -577,27 +585,22 @@ class LicenseChecker:
             return False, "Нет связи с сервером и локальный кэш истёк."
         status, message = self._map_server_error(
             result.get("code", ""), result.get("message", ""))
-        if status == LicenseStatus.EXPIRED:
-            self._status = LicenseStatus.EXPIRED
+        if result.get("code") in ("expired", "invalid_key", "revoked", "deactivated", "not_bound"):
+            self._status = status
             self._save_state()
-        elif status == LicenseStatus.INVALID:
-            # не торопимся стирать кэш при разовой ошибке — скажем как есть
-            pass
         return False, message
 
     def deactivate(self) -> Tuple[bool, str]:
         """Отвязывает эту машину: снимает привязку на сервере (если есть
         сеть) и очищает локальный кэш."""
+        confirmed = True
         if self.license_key:
             result = self._online_call("/v1/deactivate",
                                        {"token": self._token} if self._token else None)
-            # Даже если сети нет — локально отвязываемся обязательно:
-            # пользователь должен иметь возможность убрать лицензию с ПК.
-            if result["ok"]:
-                print("[LicenseChecker] Сервер подтвердил отвязку HWID")
-            elif result.get("network"):
-                print("[LicenseChecker] Сеть недоступна — снимаем только локальную привязку")
+            confirmed = result["ok"] or result.get("code") == "not_found"
         self._reset_state()
+        if not confirmed:
+            return False, "Сервер не подтвердил отвязку. Проверьте список машин в личном кабинете."
         return True, "Лицензия отвязана от этой машины"
 
     def acquire_run_token(self) -> Tuple[bool, str]:
@@ -610,15 +613,20 @@ class LicenseChecker:
         if not allowed:
             return False, reason
         if not self.license_key or not self._token:
-            return True, "OK (offline cache)"
+            return False, "Повторите активацию ключа."
         result = self._online_call("/v1/run_token", {"token": self._token})
         if result["ok"]:
             return True, "OK"
-        # Сеть/сервер недоступны, но статус рабочий — не блокируем расчёт
-        status_now = self.bootstrap()
-        if status_now in (LicenseStatus.ACTIVE, LicenseStatus.GRACE):
-            return True, "OK (offline)"
-        return False, "Не удалось подтвердить лицензию для запуска расчёта."
+        if result.get("network"):
+            if self._offline_status() in (LicenseStatus.ACTIVE, LicenseStatus.GRACE):
+                return True, "OK (offline)"
+            return False, "Нет связи с сервером и локальный кэш истёк."
+        code = result.get("code")
+        status, message = self._map_server_error(code, result.get("message", ""))
+        if code in ("revoked", "invalid_key", "expired", "not_active", "deactivated"):
+            self._status = status
+            self._save_state()
+        return False, message
 
     def is_calculation_allowed(self) -> Tuple[bool, str]:
         """(allowed, reason)."""
@@ -632,6 +640,8 @@ class LicenseChecker:
                 "Откройте меню «Лицензия → Активировать ключ».")
         if self._status == LicenseStatus.EXPIRED:
             return False, "Срок лицензии истёк. Продлите на https://aeroopt.app."
+        if self._status in (LicenseStatus.REVOKED, LicenseStatus.HWID_LIMIT):
+            return False, self.get_status_text()
         if self._status == LicenseStatus.INVALID:
             return False, (
                 "Лицензия недействительна, отозвана или привязана к другой "

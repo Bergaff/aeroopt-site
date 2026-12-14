@@ -90,14 +90,13 @@ const ALLOWED_ORIGINS = [
     'http://127.0.0.1:8000',
     'http://127.0.0.1:8080',
     'http://127.0.0.1:8788',
-    'null', // file://
 ];
 
 function corsHeadersFor(request) {
     const origin = request.headers.get('Origin') || '';
-    const allowOrigin = ALLOWED_ORIGINS.includes(origin) ? origin : '*';
+    const allowed = ALLOWED_ORIGINS.includes(origin);
     return {
-        'Access-Control-Allow-Origin': allowOrigin,
+        ...(allowed ? { 'Access-Control-Allow-Origin': origin } : {}),
         'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
         'Access-Control-Allow-Headers': 'Content-Type, X-AeroOpt-Client, X-Admin-Token',
         'Access-Control-Max-Age': '86400',
@@ -114,7 +113,7 @@ const json = (data, status = 200, extraHeaders = {}) =>
         status,
         headers: {
             'Content-Type': 'application/json; charset=utf-8',
-            ...(globalThis.__CORS_HEADERS__ || {}),
+            'Cache-Control': 'no-store',
             ...extraHeaders,
         },
     });
@@ -242,21 +241,12 @@ function licenseFeatures(row) {
 
 // Активные привязки (revoked_at в новой схеме, is_active=0 в старой).
 async function getActiveActivations(env, key) {
-    try {
-        const r = await env.DB.prepare(
-            'SELECT hwid, hostname, os, app_version, first_seen, last_seen ' +
-            'FROM activations WHERE license_key = ? AND revoked_at IS NULL ' +
-            'ORDER BY last_seen DESC'
-        ).bind(key).all();
-        return r.results || [];
-    } catch {
-        const r = await env.DB.prepare(
-            'SELECT hwid, hostname, os, app_version, first_seen, last_seen ' +
-            'FROM activations WHERE license_key = ? AND is_active = 1 ' +
-            'ORDER BY last_seen DESC'
-        ).bind(key).all();
-        return r.results || [];
-    }
+    const r = await env.DB.prepare(
+        'SELECT hwid, hostname, os, app_version, first_seen, last_seen ' +
+        'FROM activations WHERE license_key = ? AND revoked_at IS NULL AND is_active = 1 ' +
+        'ORDER BY last_seen DESC'
+    ).bind(key).all();
+    return r.results;
 }
 
 async function getActivation(env, key, hwid) {
@@ -321,52 +311,37 @@ async function handleActivate(req, env) {
     const maxMachines = licenseMaxMachines(license);
     const features = licenseFeatures(license);
 
-    const active = await getActiveActivations(env, key);
-    const hwidList = active.map((a) => a.hwid);
-    const alreadyBound = hwidList.includes(hwid);
-    if (!alreadyBound && hwidList.length >= maxMachines) {
-        return err('hwid_limit',
-            `Max ${maxMachines} machines. Deactivate old machine at https://aeroopt.app/account`,
-            403);
-    }
-
+    // D1 batch is one transaction. Recheck capacity inside each write,
+    // including reactivation of a previously released device.
     const token = randomBytes(32).toString('hex');
-
-    if (alreadyBound) {
-        await env.DB.prepare(
-            'UPDATE activations SET last_seen = ?, last_token = ?, last_token_ts = ?, ' +
-            'hostname = COALESCE(?, hostname), os = COALESCE(?, os), ' +
-            'app_version = COALESCE(?, app_version), is_active = 1 ' +
-            'WHERE license_key = ? AND hwid = ?'
-        ).bind(now, token, now, hostname || null, os || null, app_version || null,
-               key, hwid).run();
-        // На случай повторной активации отвязанной машины — снимаем revoke.
-        try {
-            await env.DB.prepare(
-                'UPDATE activations SET revoked_at = NULL, is_active = 1 ' +
-                'WHERE license_key = ? AND hwid = ? AND revoked_at IS NOT NULL'
-            ).bind(key, hwid).run();
-        } catch { /* старая схема без revoked_at */ }
-    } else {
-        try {
-            await env.DB.prepare(
-                'INSERT INTO activations ' +
-                '(license_key, hwid, hostname, os, app_version, first_seen, last_seen, ' +
-                'last_token, last_token_ts, is_active) ' +
-                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)'
-            ).bind(key, hwid, hostname || null, os || null, app_version || null,
-                   now, now, token, now).run();
-        } catch (e) {
-            // unique(license_key, hwid): запись уже существует (была отвязана)
-            // — реактивируем её.
-            await env.DB.prepare(
-                'UPDATE activations SET revoked_at = NULL, is_active = 1, last_seen = ?, ' +
-                'last_token = ?, last_token_ts = ?, hostname = COALESCE(?, hostname), ' +
-                'os = COALESCE(?, os), app_version = COALESCE(?, app_version) ' +
-                'WHERE license_key = ? AND hwid = ?'
-            ).bind(now, token, now, hostname || null, os || null, app_version || null,
-                   key, hwid).run().catch(() => null);
-        }
+    const capacity = `EXISTS (SELECT 1 FROM licenses l
+        WHERE l.license_key = ? AND l.revoked_at IS NULL AND
+        (SELECT COUNT(*) FROM activations a WHERE a.license_key = l.license_key
+         AND a.is_active = 1 AND a.revoked_at IS NULL) < l.max_machines)`;
+    const [updated, inserted, count] = await env.DB.batch([
+        env.DB.prepare(`UPDATE activations SET last_seen=?, last_token=?, last_token_ts=?,
+            hostname=COALESCE(?,hostname), os=COALESCE(?,os), app_version=COALESCE(?,app_version),
+            revoked_at=NULL, is_active=1
+            WHERE license_key=? AND hwid=? AND
+            ((is_active=1 AND revoked_at IS NULL AND EXISTS
+               (SELECT 1 FROM licenses WHERE license_key=? AND revoked_at IS NULL))
+             OR ${capacity})`).bind(now, token, now, hostname || null, os || null,
+                app_version || null, key, hwid, key, key),
+        env.DB.prepare(`INSERT INTO activations
+            (license_key, hwid, hostname, os, app_version, first_seen, last_seen,
+             last_token, last_token_ts, is_active)
+            SELECT ?,?,?,?,?,?,?,?,?,1 WHERE ${capacity}
+            AND NOT EXISTS (SELECT 1 FROM activations WHERE license_key=? AND hwid=?)`)
+            .bind(key, hwid, hostname || null, os || null, app_version || null,
+                  now, now, token, now, key, key, hwid),
+        env.DB.prepare(`SELECT COUNT(*) AS n FROM activations
+            WHERE license_key=? AND is_active=1 AND revoked_at IS NULL`).bind(key),
+    ]);
+    if (!(updated.meta.changes || inserted.meta.changes)) {
+        const current = await getLicense(env, key);
+        if (!current || current.revoked_at) return err('revoked', 'License revoked', 403);
+        return err('hwid_limit',
+            `Max ${maxMachines} machines. Deactivate old machine at https://aeroopt.app/account`, 403);
     }
 
     await logHeartbeat(env, key, hwid, app_version);
@@ -380,7 +355,7 @@ async function handleActivate(req, env) {
         expires_at: expiresAt,
         grace_until: expiresAt ? expiresAt + GRACE_DAYS * DAY : null,
         offline_until: now + OFFLINE_DAYS * DAY,
-        hwid_count: alreadyBound ? hwidList.length : hwidList.length + 1,
+        hwid_count: count.results[0].n,
         hwid_max: maxMachines,
         features,
         token,
@@ -416,13 +391,9 @@ async function handleHeartbeat(req, env) {
         return err('deactivated', 'This machine was deactivated', 403);
     }
 
-    // token проверяем, если клиент его прислал (защита от replay/угона)
-    if (token && activation.last_token && token !== activation.last_token) {
-        const tokenHash = await sha256Hex(token);
-        const revoked = await env.DB.prepare(
-            'SELECT 1 FROM revoked_tokens WHERE token_hash = ?'
-        ).bind(tokenHash).first().catch(() => null);
-        if (revoked) return err('bad_token', 'Invalid token', 403);
+    // Older desktop clients omit the token on startup.
+    if (token && token !== activation.last_token) {
+        return err('bad_token', 'Invalid token', 403);
     }
 
     const expiresAt = licenseExpires(license);
@@ -432,10 +403,13 @@ async function handleHeartbeat(req, env) {
     }
 
     const newToken = randomBytes(32).toString('hex');
-    await env.DB.prepare(
-        'UPDATE activations SET last_seen = ?, last_token = ?, last_token_ts = ?, ' +
-        'app_version = COALESCE(?, app_version) WHERE license_key = ? AND hwid = ?'
-    ).bind(now, newToken, now, app_version || null, key, hwid).run();
+    const update = await env.DB.prepare(`UPDATE activations SET last_seen=?, last_token=?,
+        last_token_ts=?, app_version=COALESCE(?,app_version)
+        WHERE license_key=? AND hwid=? AND is_active=1 AND revoked_at IS NULL
+          AND last_token IS ? AND EXISTS
+          (SELECT 1 FROM licenses WHERE license_key=? AND revoked_at IS NULL)`)
+        .bind(now, newToken, now, app_version || null, key, hwid, activation.last_token, key).run();
+    if (!update.meta.changes) return err('bad_token', 'Activation changed. Refresh license.', 403);
 
     await logHeartbeat(env, key, hwid, app_version);
 
@@ -490,7 +464,8 @@ async function handleDeactivate(req, env) {
             'VALUES (?, ?, ?)'
         ).bind(tokenHash, key, Math.floor(Date.now() / 1000)).run().catch(() => {});
     }
-    return ok({ deactivated: true });
+    const payload = {deactivated: true, license_key: key, hwid, server_ts: Math.floor(Date.now()/1000)};
+    return ok({...payload, signature: hmacHex(env.LICENSE_HMAC_KEY, canonical(payload))});
 }
 
 /**
@@ -522,7 +497,7 @@ async function handleRunToken(req, env) {
     }
     let tokenOk = false;
     try {
-        tokenOk = activation.last_token &&
+        tokenOk = typeof token === 'string' && /^[a-f0-9]{64}$/.test(token) && activation.last_token &&
             timingSafeEqual(Buffer.from(activation.last_token, 'hex'),
                             Buffer.from(token, 'hex'));
     } catch { tokenOk = false; }
@@ -615,10 +590,8 @@ async function handleAccountInfo(req, env) {
  * Настройка в Stripe Dashboard:
  *   Developers → Webhooks → Add endpoint:
  *     URL:           https://<воркер>.workers.dev/v1/stripe_webhook
- *     Events:        checkout.session.completed
- *   В Price/Product каждого тарифа в metadata:
- *     product=personal  |  product=pro
- *   (или metadata на Checkout Session: product=personal)
+ *     Events: checkout.session.completed, checkout.session.async_payment_succeeded
+ *   На Checkout Session укажите metadata.product = personal или pro.
  * Секрет подписи (whsec_...) → wrangler secret put STRIPE_WEBHOOK_SECRET
  */
 async function handleStripeWebhook(req, env) {
@@ -632,21 +605,18 @@ async function handleStripeWebhook(req, env) {
     }
 
     let eventTs = null;
-    let eventSig = null;
+    const signatures = [];
     for (const part of sigHeader.split(',')) {
-        const [k, v] = part.split('=');
+        const [k, v] = part.trim().split('=');
         if (k === 't') eventTs = v;
-        if (k === 'v1') eventSig = v;
+        if (k === 'v1' && /^[a-f0-9]{64}$/i.test(v)) signatures.push(v);
     }
-    if (!eventTs || !eventSig) return err('bad_sig', 'Invalid stripe-signature', 400);
+    if (!/^\d+$/.test(eventTs) || !signatures.length) return err('bad_sig', 'Invalid stripe-signature', 400);
 
     const expected = createHmac('sha256', webhookSecret)
         .update(`${eventTs}.${bodyText}`, 'utf8').digest('hex');
-    let sigOk = false;
-    try {
-        sigOk = expected.length === eventSig.length &&
-            timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(eventSig, 'hex'));
-    } catch { sigOk = false; }
+    const sigOk = signatures.some(sig =>
+        timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(sig, 'hex')));
     if (!sigOk) return err('bad_sig', 'Stripe signature verification failed', 400);
 
     const age = Math.floor(Date.now() / 1000) - parseInt(eventTs, 10);
@@ -657,59 +627,68 @@ async function handleStripeWebhook(req, env) {
         return err('bad_json', 'Cannot parse Stripe payload', 400);
     }
 
-    // Идемпотентность
-    const seen = await env.DB.prepare(
-        'SELECT 1 FROM stripe_events WHERE event_id = ?'
-    ).bind(event.id).first().catch(() => null);
-    if (seen) return ok({ duplicate: true });
-
-    let licenseKey = null;
-    if (event.type === 'checkout.session.completed' && event.data?.object) {
-        const session = event.data.object;
-        const email = session.customer_details?.email || session.customer_email;
-        // product: metadata сессии → metadata line_items/price → дефолт personal
-        const product = (session.metadata?.product
-            || session.metadata?.plan
-            || 'personal').toLowerCase();
-        const spec = PRODUCTS[product] || PRODUCTS.personal;
-        if (email) {
-            licenseKey = genLicenseKey();
-            const now = Math.floor(Date.now() / 1000);
-            const expiresAt = spec.duration_days ? now + spec.duration_days * DAY : null;
-            const features = JSON.stringify(spec.features);
-            await env.DB.prepare(
-                'INSERT INTO licenses ' +
-                '(license_key, plan, max_machines, customer_email, email, ' +
-                ' expires_at, features, note, created_at, updated_at) ' +
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))"
-            ).bind(licenseKey, product, spec.default_machines, email, email,
-                   expiresAt, features, 'stripe:' + (session.id || '')).run();
-            console.log(`[license] issued ${licenseKey} for ${email} (${product})`);
-
-            // Письмо с ключом (если настроен Resend)
-            if (env.RESEND_API_KEY && env.RESEND_FROM) {
-                await sendLicenseEmail(env, email, licenseKey, product,
-                                       spec.default_machines).catch((e) =>
-                    console.error('[license] email failed:', e));
-            }
-        }
+    if (!event?.id || !event.type) return err('bad_request', 'Missing event identity');
+    const session = event.data?.object;
+    const checkout = ['checkout.session.completed', 'checkout.session.async_payment_succeeded']
+        .includes(event.type);
+    const now = Math.floor(Date.now() / 1000);
+    const record = env.DB.prepare(`INSERT INTO stripe_events
+        (event_id,event_type,payload,processed_at,license_key) VALUES (?,?,?,?,?)
+        ON CONFLICT(event_id) DO NOTHING`);
+    // Store only the identifiers required for reconciliation.
+    const summary = JSON.stringify({object_id: session?.id, payment_status: session?.payment_status});
+    if (!checkout || session?.payment_status !== 'paid') {
+        await record.bind(event.id, event.type, summary, now, null).run();
+        return ok({ignored: true});
     }
-
-    await env.DB.prepare(
-        'INSERT INTO stripe_events (event_id, event_type, payload, processed_at, license_key) ' +
-        'VALUES (?, ?, ?, ?, ?)'
-    ).bind(event.id, event.type, bodyText, Math.floor(Date.now() / 1000), licenseKey)
-     .run().catch(() => {});
-
-    return ok({ processed: true, license_key: licenseKey });
+    const email = session.customer_details?.email || session.customer_email;
+    const plan = String(session.metadata?.product || session.metadata?.plan || 'personal').toLowerCase();
+    if (!session.id || !email || !Object.hasOwn(PRODUCTS, plan)) {
+        return err('bad_request', 'Check checkout session, email and product');
+    }
+    const spec = PRODUCTS[plan];
+    const key = genLicenseKey();
+    const expires = spec.duration_days ? now + spec.duration_days * DAY : null;
+    const note = 'stripe:' + session.id;
+    const mail = Boolean(env.RESEND_API_KEY && env.RESEND_FROM);
+    // Deduplicate by Checkout Session as well as event. A legacy issuance
+    // may only have its old event or the stripe: note on the license.
+    const [, issued, , state] = await env.DB.batch([
+        env.DB.prepare(`INSERT INTO stripe_orders(session_id,event_id,license_key,mail_pending)
+            SELECT ?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM stripe_events WHERE event_id=?)
+              AND NOT EXISTS (SELECT 1 FROM licenses WHERE note=?)
+            ON CONFLICT DO NOTHING`).bind(session.id, event.id, key, mail ? 1 : 0, event.id, note),
+        env.DB.prepare(`INSERT INTO licenses
+            (license_key,plan,max_machines,customer_email,email,expires_at,features,note,created_at,updated_at)
+            SELECT license_key,?,?,?,?,?,?,?,datetime('now'),datetime('now') FROM stripe_orders
+            WHERE session_id=? AND license_key=?`).bind(plan, spec.default_machines, email, email,
+                expires, JSON.stringify(spec.features), note, session.id, key),
+        env.DB.prepare(`INSERT INTO stripe_events(event_id,event_type,payload,processed_at,license_key)
+            VALUES (?,?,?,?,(SELECT license_key FROM stripe_orders WHERE session_id=?))
+            ON CONFLICT(event_id) DO NOTHING`).bind(event.id, event.type, summary, now, session.id),
+        env.DB.prepare(`SELECT l.license_key, l.customer_email, l.plan, l.max_machines, o.mail_pending
+            FROM stripe_orders o JOIN licenses l ON l.license_key=o.license_key
+            WHERE o.session_id=? AND l.revoked_at IS NULL`).bind(session.id),
+    ]);
+    const order = state.results[0];
+    if (order?.mail_pending) {
+        if (!mail) return err('mail_unavailable', 'Check mail configuration', 503);
+        const response = await sendLicenseEmail(env, order.customer_email, order.license_key,
+            order.plan, order.max_machines, 'checkout/' + session.id);
+        if (!response.ok) return err('mail_unavailable', 'Retry delivery', 503);
+        await env.DB.prepare('UPDATE stripe_orders SET mail_pending=0 WHERE session_id=?')
+            .bind(session.id).run();
+    }
+    return ok(issued.meta.changes ? {processed: true} : {duplicate: true});
 }
 
-async function sendLicenseEmail(env, to, key, product, machines) {
+async function sendLicenseEmail(env, to, key, product, machines, idempotencyKey) {
     const productName = { personal: 'Personal', pro: 'Pro', edu: 'Educational', trial: 'Trial' }[product] || product;
     return fetch('https://api.resend.com/emails', {
         method: 'POST',
         headers: {
             'Authorization': `Bearer ${env.RESEND_API_KEY}`,
+            ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
             'Content-Type': 'application/json',
         },
         body: JSON.stringify({
@@ -786,12 +765,17 @@ async function handleAdminIssue(req, env) {
     const { email, product, max_machines, expires_in_days, note } = body;
     if (!email || !product) return err('bad_request', 'email and product required');
     const plan = String(product).toLowerCase();
-    const spec = PRODUCTS[plan];
+    const spec = Object.hasOwn(PRODUCTS, plan) && PRODUCTS[plan];
     if (!spec) return err('bad_product', `Unknown product: ${product}`);
 
     const ip = req.headers.get('CF-Connecting-IP') || '0.0.0.0';
     const licenseKey = genLicenseKey();
-    const machines = max_machines || spec.default_machines;
+    const machines = max_machines ?? spec.default_machines;
+    if (!Number.isSafeInteger(machines) || machines < 1 ||
+        (expires_in_days != null && (!Number.isSafeInteger(expires_in_days) ||
+         expires_in_days < 0 || expires_in_days > 2900000))) {
+        return err('bad_request', 'Invalid machine count or duration');
+    }
     const days = expires_in_days != null ? Number(expires_in_days) : spec.duration_days;
     const now = Math.floor(Date.now() / 1000);
     const expiresAt = days && Number.isFinite(days) ? now + days * DAY : null;
@@ -806,7 +790,7 @@ async function handleAdminIssue(req, env) {
         ).bind(licenseKey, plan, machines, email, email, note || null,
                expiresAt, features).run();
     } catch (e) {
-        return err('db_error', `DB error: ${e.message}`, 500);
+        return err('db_error', 'Database operation failed', 500);
     }
 
     await adminLog(env, 'issue', licenseKey, ip,
@@ -845,22 +829,13 @@ async function handleAdminRevoke(req, env) {
     const reason = body.reason || null;
     const ip = req.headers.get('CF-Connecting-IP') || '0.0.0.0';
 
-    const result = await env.DB.prepare(
-        "UPDATE licenses SET revoked_at = datetime('now'), revoked_reason = ?, " +
-        "updated_at = datetime('now') WHERE license_key = ? AND revoked_at IS NULL"
-    ).bind(reason, key).run();
-    if (result.meta.changes === 0) return err('not_found', 'License not found or already revoked', 404);
-
-    // Отвязываем все машины
-    try {
-        await env.DB.prepare(
-            "UPDATE activations SET revoked_at = datetime('now') WHERE license_key = ?"
-        ).bind(key).run();
-    } catch {
-        await env.DB.prepare(
-            'UPDATE activations SET is_active = 0 WHERE license_key = ?'
-        ).bind(key).run().catch(() => {});
-    }
+    const [result] = await env.DB.batch([
+        env.DB.prepare(`UPDATE licenses SET revoked_at=datetime('now'), revoked_reason=?,
+            updated_at=datetime('now') WHERE license_key=? AND revoked_at IS NULL`).bind(reason, key),
+        env.DB.prepare(`UPDATE activations SET revoked_at=datetime('now'), is_active=0
+            WHERE license_key=? AND revoked_at IS NULL`).bind(key),
+    ]);
+    if (!result.meta.changes) return err('not_found', 'License not found or already revoked', 404);
     await adminLog(env, 'revoke', key, ip, { reason });
     return ok({ revoked_at: new Date().toISOString(), reason });
 }
@@ -902,13 +877,14 @@ async function handleAdminList(req, env) {
     const url = new URL(req.url);
     const product = url.searchParams.get('product');
     const activeOnly = url.searchParams.get('active_only') === '1';
-    const limit = Math.min(parseInt(url.searchParams.get('limit') || '100', 10) || 100, 500);
+    const limit = Math.max(1, Math.min(parseInt(url.searchParams.get('limit'), 10) || 100, 500));
     const offset = parseInt(url.searchParams.get('offset') || '0', 10) || 0;
 
     let sql =
         'SELECT license_key, plan, max_machines, customer_email, ' +
-        'email, note, revoked_at, revoked_reason, expires_at, features, created_at ' +
-        'FROM licenses WHERE 1=1';
+        'email, note, revoked_at, revoked_reason, expires_at, features, created_at, ' +
+        '(SELECT COUNT(*) FROM activations a WHERE a.license_key=licenses.license_key ' +
+        'AND a.revoked_at IS NULL AND a.is_active=1) AS active_machines FROM licenses WHERE 1=1';
     const args = [];
     if (product) { sql += ' AND plan = ?'; args.push(product); }
     if (activeOnly) sql += ' AND revoked_at IS NULL';
@@ -921,7 +897,6 @@ async function handleAdminList(req, env) {
         const rows = await env.DB.prepare(sql).bind(...args).all();
         const list = [];
         for (const r of rows.results || []) {
-            const active = await getActiveActivations(env, r.license_key);
             list.push({
                 license_key: r.license_key,
                 email: r.customer_email || r.email || '',
@@ -932,14 +907,14 @@ async function handleAdminList(req, env) {
                 note: r.note,
                 revoked_at: r.revoked_at,
                 revoked_reason: r.revoked_reason,
-                active_machines: active.length,
+                active_machines: r.active_machines,
                 features: licenseFeatures(r),
                 is_active: !r.revoked_at,
             });
         }
         return ok({ licenses: list, total: list.length, limit, offset });
     } catch (e) {
-        return err('db_error', String(e?.message || e), 500);
+        return err('db_error', 'Request failed. Please retry.', 500);
     }
 }
 
@@ -997,13 +972,11 @@ async function handleAdminInspect(req, env) {
 // (например, activations.hostname / first_seen / last_seen,
 // licenses.expires_at / features). Чтобы не требовать ручных ALTER в
 // D1 Console, воркер при первом запросе сам доставляет недостающее.
-// Выполняется один раз на изолят (флаг в globalThis); все ошибки
-// «duplicate column / already exists» ожидаемы и игнорируем.
+// При временной ошибке следующий запрос повторит инициализацию.
 
 async function ensureSchema(env) {
     if (globalThis.__SCHEMA_OK__) return;
     const DB = env.DB;
-
     // 1) Создаём таблицы, если их нет вовсе (свежая база).
     //    Для существующих таблиц IF NOT EXISTS — no-op.
     await DB.prepare(`
@@ -1020,7 +993,7 @@ async function ensureSchema(env) {
             revoked_reason  TEXT,
             created_at      TEXT    NOT NULL DEFAULT (datetime('now')),
             updated_at      TEXT    NOT NULL DEFAULT (datetime('now'))
-        )`).run().catch(() => {});
+        )`).run();
 
     await DB.prepare(`
         CREATE TABLE IF NOT EXISTS activations (
@@ -1036,7 +1009,7 @@ async function ensureSchema(env) {
             last_token_ts   INTEGER,
             is_active       INTEGER NOT NULL DEFAULT 1,
             revoked_at      TEXT
-        )`).run().catch(() => {});
+        )`).run();
 
     await DB.prepare(`
         CREATE TABLE IF NOT EXISTS heartbeats (
@@ -1046,7 +1019,7 @@ async function ensureSchema(env) {
             ts              INTEGER NOT NULL,
             runs_count      INTEGER NOT NULL DEFAULT 0,
             app_version     TEXT
-        )`).run().catch(() => {});
+        )`).run();
 
     await DB.prepare(`
         CREATE TABLE IF NOT EXISTS stripe_events (
@@ -1056,14 +1029,14 @@ async function ensureSchema(env) {
             payload         TEXT NOT NULL,
             processed_at    INTEGER NOT NULL,
             license_key     TEXT
-        )`).run().catch(() => {});
+        )`).run();
 
     await DB.prepare(`
         CREATE TABLE IF NOT EXISTS revoked_tokens (
             token_hash      TEXT PRIMARY KEY,
             license_key     TEXT NOT NULL,
             revoked_at      INTEGER NOT NULL
-        )`).run().catch(() => {});
+        )`).run();
 
     await DB.prepare(`
         CREATE TABLE IF NOT EXISTS admin_audit_log (
@@ -1073,16 +1046,22 @@ async function ensureSchema(env) {
             admin_ip        TEXT,
             payload         TEXT,
             ts              INTEGER NOT NULL
-        )`).run().catch(() => {});
+        )`).run();
 
     // 2) Доставляем недостающие колонки в СТАРЫЕ таблицы.
     const addColumns = async (table, cols) => {
+        const info = await DB.prepare(`PRAGMA table_info(${table})`).all();
+        const present = new Set(info.results.map(col => col.name));
         for (const [name, decl] of cols) {
+            if (present.has(name)) continue;
             try {
                 await DB.prepare(
                     `ALTER TABLE ${table} ADD COLUMN ${name} ${decl}`
                 ).run();
-            } catch { /* колонка уже есть — нормально */ }
+            } catch (e) {
+                // Another isolate can add this column between PRAGMA and ALTER.
+                if (!/duplicate column name/i.test(e.message)) throw e;
+            }
         }
     };
     await addColumns('licenses', [
@@ -1126,6 +1105,12 @@ async function ensureSchema(env) {
         ).run();
     } catch { /* уже есть дубли (license_key,hwid) — не критично */ }
 
+    await DB.prepare(`CREATE TABLE IF NOT EXISTS stripe_orders (
+        session_id TEXT PRIMARY KEY,
+        event_id TEXT NOT NULL UNIQUE,
+        license_key TEXT NOT NULL UNIQUE,
+        mail_pending INTEGER NOT NULL DEFAULT 0
+    )`).run();
     globalThis.__SCHEMA_OK__ = true;
 }
 
@@ -1135,65 +1120,76 @@ async function ensureSchema(env) {
 
 export default {
     async fetch(req, env, ctx) {
-        globalThis.__CORS_HEADERS__ = corsHeadersFor(req);
-
-        if (req.method === 'OPTIONS') {
-            return new Response(null, { status: 204, headers: corsHeadersFor(req) });
+        const response = await dispatch(req, env);
+        for (const [name, value] of Object.entries(corsHeadersFor(req))) {
+            response.headers.set(name, value);
         }
-
-        const url = new URL(req.url);
-        const path = url.pathname;
-
-        try {
-            if (path === '/') {
-                return ok({
-                    service: 'AeroOpt License Server',
-                    status: 'ok',
-                    version: env.APP_VERSION || '4.1.0',
-                    health: '/healthz',
-                    endpoints: [
-                        'POST /v1/activate',
-                        'POST /v1/heartbeat',
-                        'POST /v1/deactivate',
-                        'POST /v1/run_token',
-                        'POST /v1/check_update',
-                        'POST /v1/account_info',
-                    ],
-                });
-            }
-            if (path === '/healthz') {
-                return ok({ status: 'ok', version: env.APP_VERSION || '4.1.0' });
-            }
-
-            // Ленивая миграция схемы под текущую базу (один раз на изолят).
-            await ensureSchema(env);
-
-            if (req.method === 'POST') {
-                switch (path) {
-                    case '/v1/activate':       return await handleActivate(req, env);
-                    case '/v1/heartbeat':      return await handleHeartbeat(req, env);
-                    case '/v1/deactivate':     return await handleDeactivate(req, env);
-                    case '/v1/run_token':      return await handleRunToken(req, env);
-                    case '/v1/check_update':   return await handleCheckUpdate(req, env);
-                    case '/v1/account_info':   return await handleAccountInfo(req, env);
-                    case '/v1/stripe_webhook': return await handleStripeWebhook(req, env);
-                    case '/v1/admin/issue':    return await handleAdminIssue(req, env);
-                    case '/v1/admin/revoke':   return await handleAdminRevoke(req, env);
-                    case '/v1/admin/restore':  return await handleAdminRestore(req, env);
-                    case '/v1/admin/set_note': return await handleAdminSetNote(req, env);
-                }
-            }
-            if (req.method === 'GET') {
-                switch (path) {
-                    case '/v1/admin/list':    return await handleAdminList(req, env);
-                    case '/v1/admin/inspect': return await handleAdminInspect(req, env);
-                }
-            }
-
-            return err('not_found', `No route for ${req.method} ${path}`, 404);
-        } catch (e) {
-            console.error('[worker] unhandled error:', e);
-            return err('server_error', String(e?.message || e), 500);
-        }
+        return response;
     },
 };
+
+async function dispatch(req, env) {
+
+    if (req.method === 'OPTIONS') {
+        return new Response(null, { status: 204, headers: corsHeadersFor(req) });
+    }
+
+    const url = new URL(req.url);
+    const path = url.pathname;
+
+    try {
+        if (path === '/') {
+            return ok({
+                service: 'AeroOpt License Server',
+                status: 'ok',
+                version: env.APP_VERSION || '4.1.0',
+                health: '/healthz',
+                endpoints: [
+                    'POST /v1/activate',
+                    'POST /v1/heartbeat',
+                    'POST /v1/deactivate',
+                    'POST /v1/run_token',
+                    'POST /v1/check_update',
+                    'POST /v1/account_info',
+                ],
+            });
+        }
+        if (path === '/healthz') {
+            return ok({ status: 'ok', version: env.APP_VERSION || '4.1.0' });
+        }
+
+        if (['/v1/activate', '/v1/heartbeat', '/v1/run_token', '/v1/deactivate'].includes(path)
+                && !env.LICENSE_HMAC_KEY?.trim()) {
+            return err('misconfigured', 'License signing is unavailable', 503);
+        }
+        // Ленивая миграция схемы под текущую базу (один раз на изолят).
+        await ensureSchema(env);
+
+        if (req.method === 'POST') {
+            switch (path) {
+                case '/v1/activate':       return await handleActivate(req, env);
+                case '/v1/heartbeat':      return await handleHeartbeat(req, env);
+                case '/v1/deactivate':     return await handleDeactivate(req, env);
+                case '/v1/run_token':      return await handleRunToken(req, env);
+                case '/v1/check_update':   return await handleCheckUpdate(req, env);
+                case '/v1/account_info':   return await handleAccountInfo(req, env);
+                case '/v1/stripe_webhook': return await handleStripeWebhook(req, env);
+                case '/v1/admin/issue':    return await handleAdminIssue(req, env);
+                case '/v1/admin/revoke':   return await handleAdminRevoke(req, env);
+                case '/v1/admin/restore':  return await handleAdminRestore(req, env);
+                case '/v1/admin/set_note': return await handleAdminSetNote(req, env);
+            }
+        }
+        if (req.method === 'GET') {
+            switch (path) {
+                case '/v1/admin/list':    return await handleAdminList(req, env);
+                case '/v1/admin/inspect': return await handleAdminInspect(req, env);
+            }
+        }
+
+        return err('not_found', `No route for ${req.method} ${path}`, 404);
+    } catch (e) {
+        console.error('[worker] request failed', e.name);
+        return err('server_error', 'Request failed. Please retry.', 500);
+    }
+}

@@ -11,11 +11,13 @@
     "db:create": "wrangler d1 create aeroopt-licenses",
     "db:migrate": "wrangler d1 execute aeroopt-licenses --file=schema.sql",
     "db:seed": "wrangler d1 execute aeroopt-licenses --file=seed.sql",
-    "db:list": "wrangler d1 execute aeroopt-licenses --command='SELECT * FROM licenses ORDER BY issued_at DESC LIMIT 20'",
+    "db:list": "wrangler d1 execute aeroopt-licenses --command='SELECT plan, max_machines, expires_at, created_at FROM licenses ORDER BY created_at DESC LIMIT 20'",
     "db:reset": "wrangler d1 execute aeroopt-licenses --file=schema.sql --command='DELETE FROM licenses'",
-    "secrets:set": "wrangler secret put"
+    "secrets:set": "wrangler secret put",
+    "test": "node --test tests/*.test.mjs"
   },
   "devDependencies": {
+    "miniflare": "^3.20240909.0",
     "wrangler": "^3.78.0"
   },
   "engines": {

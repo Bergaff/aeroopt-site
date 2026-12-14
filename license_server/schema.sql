@@ -86,3 +86,10 @@ CREATE TABLE IF NOT EXISTS admin_audit_log (
 );
 CREATE INDEX IF NOT EXISTS idx_admin_audit_ts ON admin_audit_log(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_admin_audit_key ON admin_audit_log(license_key);
+
+CREATE TABLE IF NOT EXISTS stripe_orders (
+    session_id TEXT PRIMARY KEY,
+    event_id TEXT NOT NULL UNIQUE,
+    license_key TEXT NOT NULL UNIQUE,
+    mail_pending INTEGER NOT NULL DEFAULT 0
+);
