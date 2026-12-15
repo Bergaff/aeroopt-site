@@ -13,6 +13,7 @@
 CREATE TABLE IF NOT EXISTS licenses (
     license_key     TEXT    PRIMARY KEY,             -- AERO-XXXX-XXXX-XXXX-XXXX
     plan            TEXT    NOT NULL DEFAULT 'personal', -- personal|pro|edu|trial
+    billing_plan    TEXT,                            -- exact term, e.g. personal_annual
     max_machines    INTEGER NOT NULL DEFAULT 2,
     customer_email  TEXT,
     email           TEXT,

@@ -301,3 +301,41 @@ test('build pin endpoint signs its public key only',async t=>{
     const empty=local(t);
     assert.equal((await empty.mf.dispatchFetch('https://worker.test/v1/public_key')).status,503);
 });
+
+for (const [name, columns] of [
+    ['original', "product TEXT NOT NULL DEFAULT 'personal', issued_at INTEGER NOT NULL, max_hwid_count INTEGER NOT NULL DEFAULT 2, email TEXT NOT NULL"],
+    ['restricted', "plan TEXT NOT NULL CHECK(plan IN ('personal','pro','trial','edu')), max_machines INTEGER NOT NULL"],
+]) test('annual license on '+name+' D1 schema', async t => {
+    const {mf,manage,post} = local(t);
+    const db = await mf.getD1Database('DB');
+    await db.prepare('CREATE TABLE licenses(license_key TEXT PRIMARY KEY, '+columns+')').run();
+    const product = 'personal_annual';
+    const issued = await manage('issue',{email,product,max_machines:3});
+    assert.equal(issued.ok,true,issued.message);
+    const {license_key,expires_at} = issued;
+    assert.ok(expires_at > Date.now()/1000 + 364*86400);
+    const activated = await post('activate',{license_key,hwid:randomUUID()});
+    assert.equal(activated.product,product);
+    assert.equal(activated.expires_at,expires_at);
+    const list = await mf.dispatchFetch('https://worker.test/v1/admin/list?product='+product,
+        {headers:{'X-Admin-Token':admin}});
+    assert.equal((await list.json()).licenses[0].product, product);
+    if (name==='original') {
+        const row = await db.prepare('SELECT * FROM licenses').first();
+        assert.equal(row.max_hwid_count,3);
+        assert.ok(row.issued_at>0);
+    }
+    const renewed = await manage('renew',{license_key,expected_expiry:expires_at});
+    assert.ok(renewed.expires_at > expires_at + 364*86400);
+});
+
+test('unexpected required column is identified without disclosing customer data', async t => {
+    const {mf,manage} = local(t);
+    const db = await mf.getD1Database('DB');
+    await db.prepare('CREATE TABLE licenses(license_key TEXT PRIMARY KEY, extra_required TEXT NOT NULL)').run();
+    const result = await manage('issue',{email,product:'personal_annual'});
+    assert.equal(result.code,'db_required');
+    assert.match(result.message,/licenses\.extra_required/);
+    assert.ok(!result.message.includes(email));
+    assert.equal((await db.prepare('SELECT count(*) AS n FROM licenses').first()).n,0);
+});

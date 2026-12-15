@@ -191,13 +191,44 @@ function licenseTimeStatus(expiresAt, now, plan) {
 // D1 helpers (совместимы со старой и новой схемой activations)
 // =====================================================================
 
+// SQLite retains the original NOT NULL and CHECK constraints after ALTER TABLE.
+// Keep writes inside the caller's D1 batch, including the payment/device guard.
+let licenseSchema;
+function insertLicense(env, {key, plan, machines, email=null, expires, note=null}, guard='', args=[]) {
+    const {columns, constrained} = licenseSchema;
+    const base = PRODUCTS[plan].months ? 'personal' : plan;
+    const fields = {
+        license_key:key, plan:constrained ? base : plan, billing_plan:plan,
+        max_machines:machines, customer_email:email, email:email ?? '',
+        expires_at:expires, features:JSON.stringify(PRODUCTS[plan].features), note:note ?? ''
+    };
+    if (columns.has('issued_at')) fields.issued_at = Math.floor(Date.now()/1000);
+    if (columns.has('product')) fields.product = base;
+    if (columns.has('max_hwid_count')) fields.max_hwid_count = machines;
+    const names = Object.keys(fields);
+    return env.DB.prepare(`INSERT INTO licenses (${names.join(',')},created_at,updated_at)
+        SELECT ${names.map(()=>'?').join(',')},datetime('now'),datetime('now') ${guard}`)
+        .bind(...Object.values(fields), ...args);
+}
+
+function issueError(error) {
+    // Do not expose SQL, customer data, or keys in admin messages.
+    const msg = String(error.message);
+    const column = /NOT NULL constraint failed: licenses\.([a-z0-9_]+)/i.exec(msg);
+    if (column) return err('db_required', 'D1 требует поле licenses.'+column[1], 500);
+    if (/CHECK constraint/i.test(msg)) return err('db_check','D1 отклонила данные по условию CHECK. Проверьте схему licenses.',500);
+    if (/UNIQUE constraint/i.test(msg)) return err('db_unique','D1 требует уникальное значение. Проверьте список лицензий.',409);
+    const code = /\b(SQLITE_[A-Z_]+|D1_[A-Z_]+)\b/.exec(msg)?.[1] || 'DB_ERROR';
+    return err('db_error', 'Ошибка записи лицензии в D1 ('+code+'). Проверьте журнал Worker.',500);
+}
+
 async function getLicense(env, key) {
     // Каноническая схема: plan / max_machines. Поля product / max_hwid_count
     // оставлены в JS-нормализаторах (licensePlan/licenseMaxMachines) на случай
     // совсем старых баз, но в SQL их не запрашиваем — D1 падает на
     // несуществующих колонках.
     return env.DB.prepare(
-        'SELECT license_key, plan, max_machines, customer_email, email, note, ' +
+        'SELECT license_key, COALESCE(billing_plan,plan) AS plan, max_machines, customer_email, email, note, ' +
         'expires_at, revoked_at, revoked_reason, created_at, features ' +
         'FROM licenses WHERE license_key = ?'
     ).bind(key).first();
@@ -657,15 +688,12 @@ async function handleStripeWebhook(req, env) {
             SELECT ?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM stripe_events WHERE event_id=?)
               AND NOT EXISTS (SELECT 1 FROM licenses WHERE note=?)
             ON CONFLICT DO NOTHING`).bind(session.id, event.id, key, mail ? 1 : 0, event.id, note),
-        env.DB.prepare(`INSERT INTO licenses
-            (license_key,plan,max_machines,customer_email,email,expires_at,features,note,created_at,updated_at)
-            SELECT license_key,?,?,?,?,?,?,?,datetime('now'),datetime('now') FROM stripe_orders
-            WHERE session_id=? AND license_key=?`).bind(plan, entry.machines, email, email,
-                expires, JSON.stringify(spec.features), note, session.id, key),
+        insertLicense(env, {key,plan,machines:entry.machines,email,expires,note},
+            'WHERE EXISTS (SELECT 1 FROM stripe_orders WHERE session_id=? AND license_key=?)',[session.id,key]),
         env.DB.prepare(`INSERT INTO stripe_events(event_id,event_type,payload,processed_at,license_key)
             VALUES (?,?,?,?,(SELECT license_key FROM stripe_orders WHERE session_id=?))
             ON CONFLICT(event_id) DO NOTHING`).bind(event.id, event.type, summary, now, session.id),
-        env.DB.prepare(`SELECT l.license_key, l.customer_email, l.plan, l.max_machines, o.mail_pending
+        env.DB.prepare(`SELECT l.license_key, l.customer_email, COALESCE(l.billing_plan,l.plan) AS plan, l.max_machines, o.mail_pending
             FROM stripe_orders o JOIN licenses l ON l.license_key=o.license_key
             WHERE o.session_id=? AND l.revoked_at IS NULL`).bind(session.id),
         env.DB.prepare('INSERT OR IGNORE INTO receipts SELECT ?, license_key, ?, ? FROM stripe_orders WHERE session_id=?')
@@ -784,18 +812,10 @@ async function handleAdminIssue(req, env) {
     if (spec.months && expires_in_days != null) return err('bad_request', 'Fixed calendar term');
     const now = Math.floor(Date.now() / 1000);
     const expiresAt = planEnd(spec, now, expires_in_days);
-    const features = JSON.stringify(spec.features);
-
     try {
-        await env.DB.prepare(
-            'INSERT INTO licenses ' +
-            '(license_key, plan, max_machines, customer_email, email, note, ' +
-            ' expires_at, features, created_at, updated_at) ' +
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))"
-        ).bind(licenseKey, plan, machines, email, email, note || null,
-               expiresAt, features).run();
+        await insertLicense(env, {key:licenseKey,plan,machines,email,expires:expiresAt,note}).run();
     } catch (e) {
-        return err('db_error', 'Database operation failed', 500);
+        return issueError(e);
     }
 
     await adminLog(env, 'issue', licenseKey, ip,
@@ -919,13 +939,13 @@ async function handleAdminList(req, env) {
     const offset = parseInt(url.searchParams.get('offset') || '0', 10) || 0;
 
     let sql =
-        'SELECT license_key, plan, max_machines, customer_email, ' +
+        'SELECT license_key, COALESCE(billing_plan,plan) AS plan, max_machines, customer_email, ' +
         'email, note, revoked_at, revoked_reason, expires_at, features, created_at, ' +
         "EXISTS(SELECT 1 FROM stripe_orders o WHERE o.license_key=licenses.license_key AND o.session_id LIKE 'subscription/%') AS automatic, " +
         '(SELECT COUNT(*) FROM activations a WHERE a.license_key=licenses.license_key ' +
         'AND a.revoked_at IS NULL AND a.is_active=1) AS active_machines FROM licenses WHERE 1=1';
     const args = [];
-    if (product) { sql += ' AND plan = ?'; args.push(product); }
+    if (product) { sql += ' AND COALESCE(billing_plan,plan) = ?'; args.push(product); }
     if (activeOnly) sql += ' AND revoked_at IS NULL';
     // created_at может быть NULL у старых ключей — подстраховываемся сортировкой
     // по rowid (порядок вставки) при этом NULL'ах.
@@ -1104,7 +1124,14 @@ async function ensureSchema(env) {
             }
         }
     };
+    const original = await DB.prepare('PRAGMA table_info(licenses)').all();
+    const ddl = await DB.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='licenses'").first();
+    licenseSchema = {
+        columns: new Set(original.results.map(c=>c.name)),
+        constrained: /\bCHECK\s*\([^)]*\bplan\b/i.test(ddl?.sql || '')
+    };
     await addColumns('licenses', [
+        ['billing_plan', 'TEXT'],
         ['plan', "TEXT NOT NULL DEFAULT 'personal'"],
         ['max_machines', 'INTEGER NOT NULL DEFAULT 2'],
         ['customer_email', 'TEXT'],
@@ -1213,9 +1240,8 @@ async function trial(req, env) {
         return err('disabled','Trial unavailable',403);
     await env.DB.batch([
         env.DB.prepare('INSERT OR IGNORE INTO trials VALUES(?,?)').bind(device,key),
-        env.DB.prepare(`INSERT INTO licenses(license_key,plan,max_machines,expires_at,features)
-            SELECT license_key,'trial',1,?,? FROM trials WHERE device=? AND license_key=?`)
-            .bind(now+14*DAY, JSON.stringify(PRODUCTS.trial.features), device, key)
+        insertLicense(env, {key,plan:'trial',machines:1,expires:now+14*DAY},
+            'WHERE EXISTS (SELECT 1 FROM trials WHERE device=? AND license_key=?)',[device,key])
     ]);
     const row = await env.DB.prepare('SELECT license_key FROM trials WHERE device=?').bind(device).first();
     return handleActivate(new Request(req.url,{method:'POST',
@@ -1279,9 +1305,8 @@ async function subscriptionInvoice(event, env, now) {
         return err('unavailable','Check issuance and email settings',503);
     const [, , , receipt, state] = await db.batch([
         db.prepare('INSERT OR IGNORE INTO stripe_orders VALUES(?,?,?,1)').bind(orderId,event.id,key),
-        db.prepare(`INSERT INTO licenses(license_key,plan,max_machines,customer_email,email,expires_at,features)
-            SELECT license_key,'personal_monthly',?,?,?,?,? FROM stripe_orders WHERE session_id=? AND license_key=?`)
-            .bind(plan.machines,invoice.customer_email,invoice.customer_email,end,JSON.stringify(spec.features),orderId,key),
+        insertLicense(env, {key,plan:'personal_monthly',machines:plan.machines,email:invoice.customer_email,expires:end},
+            'WHERE EXISTS (SELECT 1 FROM stripe_orders WHERE session_id=? AND license_key=?)',[orderId,key]),
         db.prepare(`UPDATE licenses SET expires_at=max(expires_at,?),updated_at=datetime('now')
             WHERE license_key=(SELECT license_key FROM stripe_orders WHERE session_id=?) AND revoked_at IS NULL`)
             .bind(end,orderId),
@@ -1292,7 +1317,7 @@ async function subscriptionInvoice(event, env, now) {
     ]);
     const order = state.results[0];
     if (order?.mail_pending && !order.revoked_at) {
-        const sent = await sendLicenseEmail(env,order.customer_email,order.license_key,order.plan,order.max_machines,orderId);
+        const sent = await sendLicenseEmail(env,order.customer_email,order.license_key,order.billing_plan || order.plan,order.max_machines,orderId);
         if (!sent.ok) return err('mail_unavailable','Retry delivery',503);
         await db.prepare('UPDATE stripe_orders SET mail_pending=0 WHERE session_id=?').bind(orderId).run();
     }
