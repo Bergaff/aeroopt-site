@@ -349,7 +349,7 @@ class LicenseChecker:
                         "message":"Проверьте открытый ключ Ed25519 и пакет cryptography."}
         if not self._public_key and not self._hmac_key:
             return {"ok":False, "network":False, "code":"configuration",
-                    "message":"Не настроен открытый ключ Ed25519. Обратитесь к поставщику сборки."}
+                    "message":"В сборке отсутствует открытый ключ сервера Ed25519. Запустите AeroOpt через Start_AeroOpt.cmd от поставщика или обновите сборку."}
         data = self._api(path, payload)
         if data is None:
             log.warning("← %s: нет ответа/сеть недоступна", path)

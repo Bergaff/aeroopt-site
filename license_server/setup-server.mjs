@@ -46,14 +46,14 @@ async function check(expected) {
             const get = path=>fetch(origin+path,{redirect:"error", signal:AbortSignal.timeout(8000)});
             const res = await get("/v1/public_key");
             const {algorithm,public_key,signature} = await res.json();
-            if (res.ok && algorithm==="Ed25519" && public_key && signature) {
+            if (res.ok && algorithm==="Ed25519" && /^[A-Za-z0-9+/]{43}=$/.test(public_key) && signature) {
                 const x=Buffer.from(public_key,"base64").toString("base64url");
                 const key=createPublicKey({key:{kty:"OKP",crv:"Ed25519",x},format:"jwk"});
                 const signed=verify(null,Buffer.from(JSON.stringify({algorithm,public_key})),key,
                                     Buffer.from(signature,"base64"));
                 const auth=await get("/v1/admin/dashboard");
                 if ((!expected || expected===x) && signed && auth.status===401 &&
-                    (await auth.json()).code==="no_admin_token") return;
+                    (await auth.json()).code==="no_admin_token") return public_key;
             }
         } catch { /* Wait for deployment propagation. */ }
         await delay(3000);
@@ -71,5 +71,21 @@ if (!before.has(secret) && !secretNames().has(secret)) {
 } else {
     console.log("Keeping the existing Ed25519 secret.");
 }
-await check(expected);
+const pin=await check(expected);
+// Generated launcher is deliberately scoped to one process. Do not write
+// environment variables to the registry or change another installation.
+const launcher = [
+    "@echo off",
+    "setlocal DisableDelayedExpansion",
+    'cd /d "%~dp0" || exit /b 1',
+    'if not exist "AeroOpt.exe" (',
+    '    echo Copy this file next to AeroOpt.exe and run it again.',
+    '    pause',
+    '    exit /b 1',
+    ')',
+    'set "AEROOPT_ED25519_PUBLIC_KEY='+pin+'"',
+    'start "" "%~dp0AeroOpt.exe"',
+    ''
+].join("\r\n");
+writeFileSync(join("..","Start_AeroOpt.cmd"),launcher,{encoding:"ascii"});
 console.log("Ed25519 and /v1/admin/dashboard verified.");

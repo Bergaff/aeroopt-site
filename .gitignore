@@ -15,3 +15,5 @@ Thumbs.db
 .dev.vars*
 
 *.jwk
+
+/Start_AeroOpt.cmd
