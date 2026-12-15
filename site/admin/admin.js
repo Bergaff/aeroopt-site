@@ -53,7 +53,8 @@ async function adminApi(method, path, body) {
         throw new Error(`Сервер вернул невалидный JSON (HTTP ${r.status})`);
     }
     if (!data.ok) {
-        throw new Error(data.message || data.code || `HTTP ${r.status}`);
+        throw Object.assign(new Error(data.message || data.code || `HTTP ${r.status}`),
+                            {status: r.status, code: data.code});
     }
     return data;
 }
@@ -205,7 +206,25 @@ async function loadList(login = false) {
     const qs = params.toString() ? `?${params.toString()}` : "";
     try {
         const data = await adminApi("GET", `/v1/admin/list${qs}`);
-        await refreshDashboard();
+        // /list authenticates the administrator even on pre-dashboard Workers.
+        if (!Array.isArray(data.licenses)) throw new Error("Нет списка лицензий");
+        const notice = document.getElementById("compat");
+        let legacy = false;
+        try {
+            await refreshDashboard();
+        } catch (error) {
+            if (error.status !== 404 || error.code !== "not_found") throw error;
+            legacy = true;
+            notice.textContent = "Сервер лицензий устарел. Для статистики, срочных тарифов и Ed25519 запустите Setup_License_Server.bat из AeroOpt Site и обновите страницу.";
+            const product = document.getElementById("f-product");
+            for (const option of product.options) {
+                option.disabled = ["personal_monthly", "personal_annual"].includes(option.value);
+            }
+            if (product.selectedOptions[0]?.disabled) product.value = "personal";
+            updateTerm();
+        }
+        notice.hidden = !legacy;
+        document.getElementById("dashboard-extras").hidden = legacy;
         const tbody = document.getElementById("licenses-tbody");
         const empty = document.getElementById("list-empty");
         const info = document.getElementById("list-info");
@@ -224,7 +243,7 @@ async function loadList(login = false) {
         empty.style.display = "none";
         for (const l of filtered) {
             const tr = document.createElement("tr");
-            const renew = !l.automatic && !l.revoked_at && ['personal_monthly','personal_annual'].includes(l.product)
+            const renew = !legacy && !l.automatic && !l.revoked_at && ['personal_monthly','personal_annual'].includes(l.product)
                 ? `<a href="#" data-action="renew" data-expiry="${Number(l.expires_at)}" data-key="${escapeHtml(l.license_key)}">продлить</a> · ` : '';
             const actions = l.revoked_at
                 ? `<a href="#" data-action="restore" data-key="${escapeHtml(l.license_key)}">восстановить</a>`

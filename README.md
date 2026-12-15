@@ -89,6 +89,8 @@ npx wrangler r2 bucket put aeroopt-site legal/terms.html --file=legal/terms.html
 
 ## 📌 Настройка лицензионного сервера
 
+При ошибке `No route for GET /v1/admin/dashboard` обновите Worker. В Windows запустите **Setup_License_Server.bat** в корне сайта с Node.js LTS. [Инструкция для владельца и настройка Ed25519](license_server/ARENA.md).
+
 Сайт и десктоп-приложение работают с Cloudflare Worker + D1:
 `https://aeroopt-license-server.tgmg.workers.dev`
 (планируется кастомный домен `api.aeroopt.app`).

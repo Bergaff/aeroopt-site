@@ -1347,6 +1347,15 @@ async function dispatch(req, env) {
                 ],
             });
         }
+        if (path === '/v1/public_key' && req.method === 'GET') {
+            if (!env.ED25519_PRIVATE_KEY) return err('misconfigured','Ed25519 not configured',503);
+            const jwk = JSON.parse(env.ED25519_PRIVATE_KEY);
+            if (jwk.kty !== 'OKP' || jwk.crv !== 'Ed25519' || !/^[A-Za-z0-9_-]{43}$/.test(jwk.x))
+                return err('misconfigured','Invalid Ed25519 key',503);
+            const sign = await signer(req,{ED25519_PRIVATE_KEY:env.ED25519_PRIVATE_KEY});
+            const payload = {algorithm:'Ed25519', public_key:Buffer.from(jwk.x,'base64url').toString('base64')};
+            return ok({...payload,signature:await sign(payload)});
+        }
         if (path === '/healthz') {
             return ok({ status: 'ok', version: env.APP_VERSION || '4.1.0' });
         }

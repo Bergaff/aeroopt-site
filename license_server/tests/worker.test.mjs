@@ -288,3 +288,16 @@ test('scheduled reminders at 7, 3, 1 days are idempotent',async t=>{
     }
     assert.equal(messages.length,3);
 });
+
+test('build pin endpoint signs its public key only',async t=>{
+    const {generateKeyPairSync,verify}=await import('node:crypto');
+    const {privateKey, publicKey}=generateKeyPairSync('ed25519');
+    const {mf}=local(t,{ED25519_PRIVATE_KEY:JSON.stringify(privateKey.export({format:'jwk'}))});
+    const result=await (await mf.dispatchFetch('https://worker.test/v1/public_key')).json();
+    const {algorithm,public_key,signature}=result;
+    assert.deepEqual(Object.keys(result).sort(),['algorithm','ok','public_key','server_ts','signature']);
+    assert.equal(public_key,publicKey.export({format:'der',type:'spki'}).subarray(-32).toString('base64'));
+    assert.ok(verify(null,Buffer.from(JSON.stringify({algorithm,public_key})),publicKey,Buffer.from(signature,'base64')));
+    const empty=local(t);
+    assert.equal((await empty.mf.dispatchFetch('https://worker.test/v1/public_key')).status,503);
+});

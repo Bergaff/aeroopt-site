@@ -39,6 +39,8 @@
 
         <section id="dashboard-section" style="display: none;">
             <hr>
+            <p id="compat" role="status" hidden></p>
+            <div id="dashboard-extras">
             <h2>Активность и платежи</h2>
             <div id="metrics" aria-live="polite"></div>
             <p class="note">За 30 дней учитываются уникальные адреса почты и ключи активных устройств,
@@ -47,6 +49,7 @@
             <p>Настройки действуют для новых ключей. Изменения лимита отразите также в условиях продажи.
                 Перед отключением закройте соответствующую платёжную ссылку в Stripe.</p>
             <div id="catalog"></div>
+            </div>
             <hr>
             <h2>Выдать ключ</h2>
             <p>
@@ -152,6 +155,6 @@
         </section>
     </main>
 
-    <script src="admin.js"></script>
+    <script src="admin.js?v=dashboard2"></script>
 </body>
 </html>
