@@ -17,11 +17,12 @@ import base64
 import os
 
 # Release builds pin the base64 raw Ed25519 public key here.
-PUBLIC_KEY = ""
+RELEASE_PUBLIC_KEY = "tpIQP3j0o8E5zugHpjjTY7YLIEVE644lp6OK3ViehGg="
+CUSTOM_PUBLIC_KEY = ""
 _pin_file = os.path.join(os.path.dirname(__file__), "ed25519.pub")
 if os.path.isfile(_pin_file):
     with open(_pin_file, encoding="ascii") as _pin:
-        PUBLIC_KEY = _pin.read().strip()
+        CUSTOM_PUBLIC_KEY = _pin.read().strip()
 
 import hashlib
 import hmac as hmac_mod
@@ -119,10 +120,16 @@ class LicenseChecker:
     def __init__(self, server_url: Optional[str] = None,
                  hmac_key=None, app_version: str = "4.1.0", public_key=None):
         env_url = os.environ.get("AEROOPT_LICENSE_SERVER", "").strip()
+        if getattr(sys, "frozen", False) and not CUSTOM_PUBLIC_KEY:
+            env_url = ""  # Official EXE always contacts the pinned server.
         self._server_url = (server_url or env_url or self.DEFAULT_URL).rstrip("/")
         self._app_version = app_version
 
-        self._public_key = PUBLIC_KEY or public_key or os.getenv("AEROOPT_ED25519_PUBLIC_KEY", "").strip()
+        if self._server_url == self.DEFAULT_URL:
+            self._public_key = public_key or RELEASE_PUBLIC_KEY
+        else:
+            self._public_key = CUSTOM_PUBLIC_KEY or public_key or os.getenv(
+                "AEROOPT_ED25519_PUBLIC_KEY", "").strip()
         legacy = hmac_key or os.getenv("AEROOPT_LICENSE_HMAC_KEY", "")
         self._hmac_key = b"" if self._public_key else (
             legacy.encode() if isinstance(legacy, str) else bytes(legacy))
@@ -349,7 +356,7 @@ class LicenseChecker:
                         "message":"Проверьте открытый ключ Ed25519 и пакет cryptography."}
         if not self._public_key and not self._hmac_key:
             return {"ok":False, "network":False, "code":"configuration",
-                    "message":"В сборке отсутствует открытый ключ сервера Ed25519. Запустите AeroOpt через Start_AeroOpt.cmd от поставщика или обновите сборку."}
+                    "message":"В сборке отсутствует открытый ключ сервера Ed25519. Обновите сборку AeroOpt у поставщика."}
         data = self._api(path, payload)
         if data is None:
             log.warning("← %s: нет ответа/сеть недоступна", path)

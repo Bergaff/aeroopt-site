@@ -72,20 +72,5 @@ if (!before.has(secret) && !secretNames().has(secret)) {
     console.log("Keeping the existing Ed25519 secret.");
 }
 const pin=await check(expected);
-// Generated launcher is deliberately scoped to one process. Do not write
-// environment variables to the registry or change another installation.
-const launcher = [
-    "@echo off",
-    "setlocal DisableDelayedExpansion",
-    'cd /d "%~dp0" || exit /b 1',
-    'if not exist "AeroOpt.exe" (',
-    '    echo Copy this file next to AeroOpt.exe and run it again.',
-    '    pause',
-    '    exit /b 1',
-    ')',
-    'set "AEROOPT_ED25519_PUBLIC_KEY='+pin+'"',
-    'start "" "%~dp0AeroOpt.exe"',
-    ''
-].join("\r\n");
-writeFileSync(join("..","Start_AeroOpt.cmd"),launcher,{encoding:"ascii"});
+console.log("Verified public key (compare with RELEASE_PUBLIC_KEY before building):", pin);
 console.log("Ed25519 and /v1/admin/dashboard verified.");

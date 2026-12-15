@@ -8,7 +8,6 @@ call npm install --no-audit --no-fund || goto fail
 call node_modules\.bin\wrangler.cmd login || goto fail
 node setup-server.mjs || goto fail
 echo Server verified.
-echo Existing build: copy Start_AeroOpt.cmd next to AeroOpt.exe and run the CMD.
 echo New build: run python build_exe.py in the AeroOpt folder.
 pause
 exit /b 0
