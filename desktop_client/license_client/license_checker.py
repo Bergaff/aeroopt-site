@@ -639,12 +639,32 @@ class LicenseChecker:
             log.exception("Исключение в activate()")
             raise
 
+    def _session_call(self, path):
+        """One signed refresh for an already bound device, never re-activate."""
+        result = self._online_call(path, {"token":self._token} if self._token else None)
+        if result.get("code") != "bad_token":
+            return result
+        log.info("Устарела сессия %s, проверка привязки через heartbeat", path)
+        # Same recovery endpoint as bootstrap. Checks key, HWID, expiry and
+        # active binding on the Worker. _online_call verifies the signature.
+        fresh = self._online_call("/v1/heartbeat")
+        if fresh.get("ok") and path == "/v1/run_token":
+            data = fresh["data"]
+            if not data.get("token") or data.get("status") not in ("active","grace"):
+                return {"ok":False,"code":"bad_token"}
+            self._apply_signed_state(data)
+            fresh = self._online_call(path, {"token":self._token})
+        if fresh.get("network"):
+            # Never grant offline access in response to a server refusal.
+            return {"ok":False,"code":"refresh_failed",
+                    "message":"Сессия устарела. Для обновления проверьте соединение и повторите запуск."}
+        return fresh
+
     def heartbeat(self) -> Tuple[bool, str]:
         """Принудительная онлайн-проверка (меню «Статус лицензии»)."""
         if not self.license_key:
             return False, "Нет активной лицензии"
-        result = self._online_call("/v1/heartbeat",
-                                   {"token": self._token} if self._token else None)
+        result = self._session_call("/v1/heartbeat")
         if result["ok"]:
             self._apply_signed_state(result["data"])
             return True, self.get_status_text()
@@ -684,7 +704,7 @@ class LicenseChecker:
             return False, reason
         if not self.license_key or not self._token:
             return False, "Повторите активацию ключа."
-        result = self._online_call("/v1/run_token", {"token": self._token})
+        result = self._session_call("/v1/run_token")
         if result["ok"]:
             return True, "OK"
         if result.get("network"):
@@ -693,7 +713,7 @@ class LicenseChecker:
             return False, "Нет связи с сервером и локальный кэш истёк."
         code = result.get("code")
         status, message = self._map_server_error(code, result.get("message", ""))
-        if code in ("revoked", "invalid_key", "expired", "not_active", "deactivated"):
+        if code in ("revoked", "invalid_key", "expired", "not_active", "deactivated", "not_bound"):
             self._status = status
             self._save_state()
         return False, message

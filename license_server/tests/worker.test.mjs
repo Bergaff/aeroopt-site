@@ -210,6 +210,8 @@ test('Ed25519 trial, signed offline state, no reset, strict expiry', async t=>{
     assert.equal((await post('trial',{hwid})).license_key,license_key);
     assert.equal((await post('activate',{license_key,hwid:randomUUID()})).code,'trial_device');
     const heartbeat = await post('heartbeat',{license_key,hwid});
+    const stale = await post('run_token',{license_key,hwid,token:trial.token});
+    assert.equal(stale.code,'bad_token');
     const run_token = await post('run_token',{license_key,hwid,token:heartbeat.token});
     const deactivate = await post('deactivate',{license_key,hwid});
     const {spawnSync} = await import('node:child_process');
@@ -220,6 +222,7 @@ sys.path.insert(0,os.getenv('AEROOPT_CLIENT','../desktop_client'))
 from license_client.license_checker import LicenseChecker as C, LicenseStatus
 data=json.load(sys.stdin)
 key=data.pop('key')
+stale=data.pop('stale')
 with tempfile.TemporaryDirectory() as d, patch.object(C,'_compute_hwid',return_value=data['trial']['hwid']):
  C.CACHE_DIR=d
  C.STATE_FILE=d+'/test.cache'
@@ -229,10 +232,14 @@ with tempfile.TemporaryDirectory() as d, patch.object(C,'_compute_hwid',return_v
     assert not c._verify_response_signature(dict(obj,hwid='changed'),'/v1/'+path)
  c._apply_signed_state(data['trial'])
  assert C(public_key=key).bootstrap()==LicenseStatus.ACTIVE
+ with patch.object(c,'_api',side_effect=[stale,data['heartbeat'],data['run_token']]) as api:
+    assert c.acquire_run_token()[0]
+    assert [call.args[0] for call in api.call_args_list]==['/v1/run_token','/v1/heartbeat','/v1/run_token']
+    assert api.call_args.args[1]['token']==data['heartbeat']['token']
  c._proof['expires_at']+=1
  c._save_state()
  assert C(public_key=key)._status!=LicenseStatus.ACTIVE
-`],{input:JSON.stringify({trial,heartbeat,run_token,deactivate,
+`],{input:JSON.stringify({stale,trial,heartbeat,run_token,deactivate,
         key:publicKey.export({format:'der',type:'spki'}).subarray(-32).toString('base64')}),encoding:'utf8'});
     assert.equal(py.status,0,py.stderr);
     const db = await mf.getD1Database('DB');
